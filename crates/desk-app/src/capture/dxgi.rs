@@ -45,6 +45,9 @@ impl Drop for ReleaseGuard<'_> {
 
 pub struct DxgiSingleCapturer {
     pub target: MonitorTarget,
+    /// Agent mode (inside a `DesktopBoundCapturer` worker): when the duplication is lost because
+    /// the input desktop moved away, yield with `Reacquired` instead of rebuilding here. The
+    /// capturers never switch the thread's desktop themselves (Pitfall #22).
     agent_mode: bool,
     width: u32,
     height: u32,
@@ -55,13 +58,49 @@ pub struct DxgiSingleCapturer {
     has_first_frame: bool,
     last_bgra: Vec<u8>,
     start_time: Instant,
+    /// Rate limit for the "duplication lost" log line.
+    last_lost_report: Option<Instant>,
+    lost_since_report: u32,
+    /// When the current duplication was created (first-frame watchdog).
+    dupl_created_at: Instant,
+}
+
+/// "Duplication lost" is logged at most this often (a broken duplication can be lost every tick).
+const LOST_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// DXGI only delivers a picture once the desktop is presented. With the display powered off (a
+/// locked PC turns it off after a minute) that can be never, and the viewer would spin on
+/// "connecting" forever without forwarding any input that could wake the display. After this
+/// long without a first frame the picture is seeded from a GDI snapshot (black if that fails).
+const FIRST_FRAME_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What a capture does when DXGI reported no new desktop image.
+#[derive(Debug, PartialEq, Eq)]
+enum NoNewFrame {
+    /// Report `Unchanged`.
+    Skip,
+    /// Re-send the last picture (forced: keyframe, priming, keep-alive).
+    Repeat,
+    /// No picture at all and DXGI is starving: seed one (`FIRST_FRAME_GRACE`).
+    Seed,
+}
+
+fn on_no_new_frame(
+    force_frame: bool,
+    have_picture: bool,
+    since_created: std::time::Duration,
+) -> NoNewFrame {
+    match (force_frame, have_picture) {
+        (false, _) => NoNewFrame::Skip,
+        (true, true) => NoNewFrame::Repeat,
+        (true, false) if since_created < FIRST_FRAME_GRACE => NoNewFrame::Skip,
+        (true, false) => NoNewFrame::Seed,
+    }
 }
 
 impl DxgiSingleCapturer {
+    /// Duplicates `target` on the calling thread's desktop. In agent mode the thread was attached
+    /// to the input desktop by `DesktopBoundCapturer` before anything touched DXGI.
     pub fn new(target: MonitorTarget, agent_mode: bool) -> Result<Self> {
-        if agent_mode {
-            let _ = crate::service::desktop::sync_thread_to_input_desktop();
-        }
         let (width, height, device, context, duplication, staging) =
             init_duplication(target.adapter_idx, target.output_idx)?;
         Ok(Self {
@@ -76,17 +115,61 @@ impl DxgiSingleCapturer {
             has_first_frame: false,
             last_bgra: Vec::new(),
             start_time: Instant::now(),
+            last_lost_report: None,
+            lost_since_report: 0,
+            dupl_created_at: Instant::now(),
         })
+    }
+
+    /// Fills `last_bgra` for a first picture DXGI has not delivered (see `FIRST_FRAME_GRACE`).
+    fn seed_first_frame(&mut self) {
+        let total = self.width as usize * self.height as usize * 4;
+        // Same thread, same desktop. Width and height must both match: a rotated output has the
+        // same byte count with swapped sides.
+        let (w, h) = (self.width, self.height);
+        let snapshot = GdiSingleCapturer::new(self.target.clone()).and_then(|mut g| {
+            anyhow::ensure!(
+                (g.width, g.height) == (w, h),
+                "GDI {}x{} != DXGI {w}x{h}",
+                g.width,
+                g.height
+            );
+            g.acquire_bgra()?;
+            Ok(std::mem::take(&mut g.last_bgra))
+        });
+        match snapshot {
+            Ok(bgra) if bgra.len() == total => {
+                tracing::info!(
+                    "no DXGI frame from {} after {:?} (display off?); first picture taken with GDI",
+                    self.target.info.name,
+                    FIRST_FRAME_GRACE
+                );
+                self.last_bgra = bgra;
+            }
+            other => {
+                tracing::warn!(
+                    "no DXGI frame from {} after {:?} and no usable GDI snapshot ({}); sending a black first picture",
+                    self.target.info.name,
+                    FIRST_FRAME_GRACE,
+                    match other {
+                        Ok(b) => format!("size {} != {total}", b.len()),
+                        Err(e) => format!("{e:#}"),
+                    }
+                );
+                self.last_bgra = vec![0; total];
+            }
+        }
     }
 
     pub fn even_dimensions(&self) -> (u32, u32) {
         ((self.width & !1).max(2), (self.height & !1).max(2))
     }
 
+    /// Re-creates the duplication on the thread's current desktop (mode change, transient loss).
+    /// Deliberately no `SetThreadDesktop` here: after a desktop switch this D3D thread could never
+    /// get a working duplication again (Pitfall #22); `capture::DesktopBoundCapturer` follows the
+    /// input desktop with a fresh thread instead.
     fn rebuild(&mut self) -> Result<()> {
-        if self.agent_mode {
-            let _ = crate::service::desktop::sync_thread_to_input_desktop();
-        }
         let (width, height, device, context, duplication, staging) =
             init_duplication(self.target.adapter_idx, self.target.output_idx)?;
         self.width = width;
@@ -96,6 +179,7 @@ impl DxgiSingleCapturer {
         self.duplication = duplication;
         self.staging = staging;
         self.has_first_frame = false;
+        self.dupl_created_at = Instant::now();
         Ok(())
     }
 
@@ -117,6 +201,26 @@ impl DxgiSingleCapturer {
                 || e.code() == DXGI_ERROR_INVALID_CALL
                 || (self.agent_mode && e.code().0 as u32 == 0x8007_0005)
             {
+                if self.agent_mode && crate::service::desktop::input_desktop_moved_away() {
+                    // Lock / unlock / UAC: a rebuild on this thread would be lost again at once
+                    // or fail into the GDI fallback. `DesktopBoundCapturer` sees `Reacquired`
+                    // and moves capture to a fresh thread on the new desktop (Pitfall #22).
+                    return Ok(AcquireState::Reacquired);
+                }
+                self.lost_since_report += 1;
+                if self
+                    .last_lost_report
+                    .is_none_or(|t| t.elapsed() >= LOST_REPORT_INTERVAL)
+                {
+                    tracing::info!(
+                        "DXGI duplication of {} lost ({:#010x}, {}x since last report); re-creating it",
+                        self.target.info.name,
+                        e.code().0 as u32,
+                        self.lost_since_report
+                    );
+                    self.last_lost_report = Some(Instant::now());
+                    self.lost_since_report = 0;
+                }
                 self.rebuild()?;
                 return Ok(AcquireState::Reacquired);
             }
@@ -165,12 +269,18 @@ impl DxgiSingleCapturer {
     pub fn capture_next(&mut self, timeout_ms: u32, force_frame: bool) -> Result<CaptureOutcome> {
         let content_changed = match self.acquire_bgra(timeout_ms)? {
             AcquireState::Updated => true,
-            AcquireState::Unchanged => {
-                if !force_frame || self.last_bgra.is_empty() {
-                    return Ok(CaptureOutcome::Unchanged);
+            AcquireState::Unchanged => match on_no_new_frame(
+                force_frame,
+                !self.last_bgra.is_empty(),
+                self.dupl_created_at.elapsed(),
+            ) {
+                NoNewFrame::Skip => return Ok(CaptureOutcome::Unchanged),
+                NoNewFrame::Repeat => false,
+                NoNewFrame::Seed => {
+                    self.seed_first_frame();
+                    true
                 }
-                false
-            }
+            },
             AcquireState::Reacquired => return Ok(CaptureOutcome::Reacquired),
         };
 
@@ -188,9 +298,12 @@ impl DxgiSingleCapturer {
 
 /// High-speed GDI `BitBlt` capturer used automatically when DXGI Desktop Duplication is rejected
 /// (e.g. hybrid-GPU laptop display routing, HDR/10-bit surfaces, RDP/virtual displays, or slot limits).
+/// Captures the calling thread's desktop. It used to `SetThreadDesktop` on every frame to follow
+/// lock / UAC switches, but its thread usually holds D3D objects of a failed DXGI attempt (and
+/// shares the thread with DXGI outputs in the multi-monitor view), which breaks DXGI for good
+/// (Pitfall #22); agent mode follows desktops by replacing the whole capture thread instead.
 pub struct GdiSingleCapturer {
     pub target: MonitorTarget,
-    agent_mode: bool,
     width: u32,
     height: u32,
     mem_dc: HDC,
@@ -219,10 +332,7 @@ impl Drop for GdiSingleCapturer {
 }
 
 impl GdiSingleCapturer {
-    pub fn new(target: MonitorTarget, agent_mode: bool) -> Result<Self> {
-        if agent_mode {
-            let _ = crate::service::desktop::sync_thread_to_input_desktop();
-        }
+    pub fn new(target: MonitorTarget) -> Result<Self> {
         let width = target.info.width.max(2);
         let height = target.info.height.max(2);
 
@@ -274,7 +384,6 @@ impl GdiSingleCapturer {
 
         Ok(Self {
             target,
-            agent_mode,
             width,
             height,
             mem_dc,
@@ -341,9 +450,6 @@ impl GdiSingleCapturer {
     }
 
     fn acquire_bgra(&mut self) -> Result<AcquireState> {
-        if self.agent_mode {
-            let _ = crate::service::desktop::sync_thread_to_input_desktop();
-        }
         let w = self.width as i32;
         let h = self.height as i32;
 
@@ -433,7 +539,7 @@ impl SingleCapturer {
                     "DXGI capture unavailable for {} ({dxgi_err:#}), falling back to GDI BitBlt",
                     target.info.name
                 );
-                let gdi = GdiSingleCapturer::new(target, agent_mode)
+                let gdi = GdiSingleCapturer::new(target)
                     .with_context(|| format!("DXGI ({dxgi_err:#}) and GDI fallback both failed"))?;
                 Ok(Self::Gdi(gdi))
             }
@@ -478,11 +584,10 @@ impl SingleCapturer {
                 Ok(state) => Ok(state),
                 Err(e) => {
                     let target = d.target.clone();
-                    let agent_mode = d.agent_mode;
                     tracing::warn!(
                         "DXGI runtime capture failed ({e:#}), switching to GDI BitBlt fallback"
                     );
-                    let mut gdi = GdiSingleCapturer::new(target, agent_mode)?;
+                    let mut gdi = GdiSingleCapturer::new(target)?;
                     let st = gdi.acquire_bgra()?;
                     *self = SingleCapturer::Gdi(gdi);
                     Ok(st)
@@ -498,11 +603,10 @@ impl SingleCapturer {
                 Ok(out) => Ok(out),
                 Err(e) => {
                     let target = d.target.clone();
-                    let agent_mode = d.agent_mode;
                     tracing::warn!(
                         "DXGI runtime capture failed ({e:#}), switching to GDI BitBlt fallback"
                     );
-                    let mut gdi = GdiSingleCapturer::new(target, agent_mode)?;
+                    let mut gdi = GdiSingleCapturer::new(target)?;
                     let out = gdi.capture_next(force_frame)?;
                     *self = SingleCapturer::Gdi(gdi);
                     Ok(out)
@@ -781,5 +885,51 @@ impl ScreenCapturer {
             ScreenCapturer::Single(s) => s.capture_next(timeout_ms, force_frame),
             ScreenCapturer::Composite(c) => c.capture_next(timeout_ms, force_frame),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The old rule returned `Unchanged` forever when no picture existed yet, so a starving
+    /// duplication (display off) never produced a first frame and the viewer spun forever.
+    #[test]
+    fn no_new_frame_policy_seeds_only_a_starving_first_picture() {
+        let short = FIRST_FRAME_GRACE / 2;
+        let long = FIRST_FRAME_GRACE * 2;
+        assert_eq!(on_no_new_frame(false, false, long), NoNewFrame::Skip);
+        assert_eq!(on_no_new_frame(false, true, long), NoNewFrame::Skip);
+        assert_eq!(on_no_new_frame(true, true, short), NoNewFrame::Repeat);
+        assert_eq!(on_no_new_frame(true, true, long), NoNewFrame::Repeat);
+        // Normal start: DXGI gets a little time to deliver the real first picture.
+        assert_eq!(on_no_new_frame(true, false, short), NoNewFrame::Skip);
+        // Starving: seed instead of waiting forever.
+        assert_eq!(on_no_new_frame(true, false, long), NoNewFrame::Seed);
+    }
+
+    /// The seed is a real GDI snapshot with the duplication's exact size. Needs a real
+    /// interactive desktop; skipped where DXGI is unavailable (sandbox, Pitfall #9).
+    #[test]
+    fn starved_dxgi_capturer_seeds_first_picture() {
+        let Some(target) = enumerate_monitors().ok().and_then(|m| m.into_iter().next()) else {
+            eprintln!("no monitor; skipping");
+            return;
+        };
+        let mut cap = match DxgiSingleCapturer::new(target, false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("DXGI unavailable here ({e:#}); skipping");
+                return;
+            }
+        };
+        let total = cap.width as usize * cap.height as usize * 4;
+
+        cap.seed_first_frame();
+        assert_eq!(cap.last_bgra.len(), total, "seeded picture must match the duplication size");
+        assert!(
+            cap.last_bgra.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]),
+            "GDI snapshot of a live desktop should not be all black"
+        );
     }
 }

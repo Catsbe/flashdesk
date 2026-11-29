@@ -1,4 +1,6 @@
 pub mod bench;
+#[cfg(test)]
+mod desktop_switch_e2e;
 pub mod direct;
 pub mod flow;
 pub mod host_session;

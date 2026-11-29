@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{BOOL, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
-    DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, HDESK, UOI_NAME,
+    DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
@@ -31,8 +31,37 @@ fn desktop_name(hdesk: HDESK) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// Name of the desktop currently receiving user input (`Default`, `Winlogon` while locked or on
+/// a UAC prompt, ...). `None` while it cannot be opened (mid-switch, or no access to it).
+pub fn input_desktop_name() -> Option<String> {
+    unsafe {
+        let desk = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).ok()?;
+        let name = desktop_name(desk);
+        let _ = CloseDesktop(desk);
+        name
+    }
+}
+
+/// Name of the desktop the calling thread is attached to.
+pub fn thread_desktop_name() -> Option<String> {
+    unsafe { GetThreadDesktop(GetCurrentThreadId()).ok().and_then(desktop_name) }
+}
+
+/// `true` when the input desktop is known and is not the calling thread's desktop (a lock,
+/// unlock or UAC switch happened since this thread attached).
+pub fn input_desktop_moved_away() -> bool {
+    match (input_desktop_name(), thread_desktop_name()) {
+        (Some(input), Some(current)) => input != current,
+        _ => false,
+    }
+}
+
 /// Ensures the calling thread is attached to the current active input desktop (`Default` or
 /// `Winlogon` on lockscreen/UAC). Returns `Ok(true)` if the desktop changed.
+///
+/// Never call this on a thread that already created D3D/DXGI objects: after a desktop switch
+/// such a thread cannot get a working DXGI duplication again (Pitfall #22); screen capture
+/// follows desktops by moving to a fresh thread instead (`capture::DesktopBoundCapturer`).
 pub fn sync_thread_to_input_desktop() -> Result<bool> {
     unsafe {
         // DESKTOP_ALL_ACCESS (0x01FF) covers read/write/switch/hooks for capture & SendInput

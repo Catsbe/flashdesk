@@ -46,15 +46,30 @@ Set-Location $Proj
 cargo test --workspace
 ```
 
-预期共 **86 项全部 ok**：
+预期共 **115 项全部 ok**（另有 2 项 ignored，见下方「锁屏 / 解锁端到端」）：
 
 | 测试集 | 数量 | 覆盖内容 |
 |---|---|---|
-| desk-app | 55 | `net::flow` 的 5M 链路仿真；颜色转换与旧标量实现逐字节一致；缩放与分辨率上限；精确等待；基准标记块；文件传输；剪贴板；远控键盘快捷键转发（Ctrl+C/V/X 等被 egui 吞掉的按下，坑 #21）；剪贴板文字大小上限；托盘与单实例；已吊销设备删除与黑名单保留 |
-| protocol | 14 | `control_msg_variant_indices_are_stable` 与 `relay_enum_variant_indices_are_stable`；`FLDP` 二进制差量与压缩往返；更新清单 Ed25519 验签与 semver |
+| desk-app | 83 | `net::flow` 的 5M 链路仿真；颜色转换与旧标量实现逐字节一致；缩放与分辨率上限；精确等待；基准标记块；文件传输；剪贴板；远控键盘快捷键转发（Ctrl+C/V/X 等被 egui 吞掉的按下，坑 #21）；锁定键同步；剪贴板文字大小上限；托盘与单实例；已吊销设备删除与黑名单保留；DXGI 无首帧时 GDI 垫底（坑 #22） |
+| protocol | 15 | `control_msg_variant_indices_are_stable` 与 `relay_enum_variant_indices_are_stable`；`FLDP` 二进制差量与压缩往返；更新清单 Ed25519 验签与 semver |
 | base-common | 8 | 安装布局探测；原子 JSON 写；`SwitchRequest` 与 15s 看门狗转正/回滚拉黑；旧版本槽清理；`SERVICE_INTERACTIVE_CONTROL_SDDL`；图标 RGBA 绘制 |
 | relay_e2e | 7 | 中转端端到端（含 `UpdateChannel` 根签发布/分块下载与 `CheckUpdateNow` 远程触发） |
 | release-tool | 2 | `pack` 差量生成/清单签名与 `build-setup` 载荷提取校验 |
+
+### 锁屏 / 解锁端到端（改动抓屏或桌面切换后必跑，坑 #22）
+
+用私有桌面 + `SwitchDesktop` 模拟锁屏（`Default` → `Winlogon`）与解锁，驱动真实 agent 模式会话（DXGI 抓屏 → 编码 → Noise → 解码）。**会真实切换桌面约 20 秒**：屏幕几次变成全屏洋红/蓝色、正中出现一个变色方块，期间键鼠落在测试桌面，结束自动切回。只能在普通交互桌面运行，不能在沙箱桌面里跑（坑 #9）。
+
+```powershell
+$env:FLASHDESK_DESKTOP_SWITCH_E2E = "1"
+cargo test -p desk-app --release desktop_switch_host_session -- --ignored --nocapture --test-threads=1
+```
+
+预期输出含 `[switch-e2e] PASS`，21 个步骤全部 ok：会话中锁 / 解锁 3 轮、锁屏状态下新建连接后解锁；`live while locked`（锁屏画面上的变化能到达主控端）和 `live after unlock`（解锁后的变化能到达主控端）必须 ok——只看单帧会被旧线程的过渡帧蒙过去。还会打印一行 agent 路径稳态帧率。旧代码在这里有 17 项失败。
+
+> 测试进程如果被强杀，屏幕可能停在洋红色的测试桌面上：按 Ctrl+Alt+Del 再点「取消」即可回到原桌面。
+
+`FLASHDESK_DISPLAY_OFF_E2E=1` + `display_off` 过滤会关显示器约 5 秒后再连接（结束时注入一次鼠标移动唤醒）；虚拟机上关显示器通常不影响 DXGI，只有在真机上才有意义。两个开关同时打开时务必加 `--test-threads=1`，否则两项会并行互相干扰。
 
 ---
 
@@ -290,8 +305,13 @@ sudo systemctl start flashdesk-relay
 | 本机复制文字，在远端按 Ctrl+V（Shift+Insert 同理） | 远端粘贴出本机的文字；**连接前**复制的文字（≤ 256 KiB）连上后也能直接粘贴 |
 | 本机复制一张小图片，在远端支持图片的程序里 Ctrl+V | 远端粘贴出图片 |
 | 复制一张大截图（剪贴板图片） | 键鼠可能卡几秒，**这是已知遗留问题，尚未修复**（见架构文档「五、后续方向」） |
+| 会话中在被控端按 Win+L（或工具栏发 Ctrl+Alt+Del）锁屏，再在远端输入密码解锁（被控端需运行系统服务） | 锁屏界面 < 1 s 出现；解锁后 < 1 s 回到桌面并能正常操作，**不需要断开重连**（坑 #22）。重复 3 次 |
+| 被控端锁屏后等 2 分钟以上（显示器已自动熄灭），再从主控端发起连接 | 能连上（可能先是黑屏或旧锁屏画面），动一下鼠标后显示锁屏界面，可输入密码解锁 |
+| 触发被控端 UAC 弹窗（以管理员身份运行任意程序） | 画面切到 UAC 安全桌面，可点「是/否」，关闭后画面回到桌面 |
 
 > 剪贴板没同步时，看两端日志里的 `clipboard: sending local … to peer` / `clipboard: applied … from peer`（只记类型和字节数，不记内容）和 `apply remote clipboard failed`，就能判断卡在哪一端。
+>
+> 锁屏 / 解锁画面不跟随时，看被控端 `C:\ProgramData\FlashDesk\flashdesk-agent.log` 里的 `input desktop changed 'Default' -> 'Winlogon'; moving capture to a new thread`、`capture worker started on desktop …`、`DXGI duplication of … lost` 和 `no DXGI frame … after 500ms`。
 
 ---
 
@@ -303,3 +323,7 @@ sudo systemctl start flashdesk-relay
    - 服务模式：`C:\ProgramData\FlashDesk\flashdesk-agent.log`。
    - GUI 被控：exe 同目录的 `flashdesk.log`。
 4. **基准输出**：被控端那台机器上第 4 步 `--link-bench` 的完整输出。
+5. **锁屏时连不上**（坑 #22 现象 ②）：记下发起连接的时间、被控端锁屏了多久、显示器是否已熄灭，然后在被控端 `flashdesk-agent.log` 里按时间找：
+   - 没有 `host session started` → 会话根本没建起来（被控端进程被挂起 / 网络待机 / 中转路由问题），不是抓屏问题；
+   - 有 `host session started`、`capture worker started on desktop 'Winlogon'`，随后出现 `no DXGI frame from … after 500ms` → 熄屏导致 DXGI 不出帧，新版应已用 GDI/黑帧垫底并能连上，动鼠标唤醒；
+   - 有 `抓屏初始化失败` 或 `未检测到任何可用的活动显示器` → 熄屏时显示输出被移除，需要另外处理。

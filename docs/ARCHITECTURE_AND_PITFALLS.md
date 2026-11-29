@@ -1,6 +1,6 @@
 # FlashDesk 架构设计、开发约束与踩坑交接文档
 
-> 本文档面向后续接手维护、排错与扩展开发 **FlashDesk** 的 AI Agent 及人类开发者，完整记录已定稿的系统架构、模块职责、工具链与打包规范，以及开发和真机联调过程中实际踩过并已解决的全部核心问题（Pitfalls #1–#21）。
+> 本文档面向后续接手维护、排错与扩展开发 **FlashDesk** 的 AI Agent 及人类开发者，完整记录已定稿的系统架构、模块职责、工具链与打包规范，以及开发和真机联调过程中实际踩过并已解决的全部核心问题（Pitfalls #1–#22）。
 > **安装程序与自动更新架构详述见：[AUTO_UPDATE_AND_INSTALLER.md](AUTO_UPDATE_AND_INSTALLER.md)。**
 
 ---
@@ -83,8 +83,9 @@ e:\Antigravity项目\flashdesk\
             ├── config.rs               # AppConfig（固定 %USERPROFILE%\.flashdesk\config.json 与分离 root.key、已签发台账与仅吊销可删）
             ├── update\mod.rs           # 中转更新客户端、差量应用/全量回退、24h 定时与 IPC/远程触发
             ├── capture\                # 抓屏模块
+            │   ├── mod.rs              # FrameSource 抽象 + DesktopBoundCapturer（agent 模式按输入桌面换抓屏线程，坑 #22）
             │   ├── monitors.rs         # DXGI 适配器与输出枚举 + GetDpiForMonitor (Per-Monitor DPI v2)
-            │   └── dxgi.rs             # 三层单屏抓取（DuplicateOutput1 → DuplicateOutput → GdiSingleCapturer）与全景合成
+            │   └── dxgi.rs             # 三层单屏抓取（DuplicateOutput1 → DuplicateOutput → GdiSingleCapturer）、无首帧 GDI 垫底与全景合成
             ├── codec\                  # 硬件与软件编解码管道
             │   ├── mod.rs              # probe_capabilities（独立线程防 COM 冲突 + 640x360 出帧探活）、BT.709 NV12/RGBA 转换
             │   ├── mf_common.rs        # MFStartup、ensure_com_mta、poll_event_until 超时轮询、Annex-B 参数集提取
@@ -98,7 +99,7 @@ e:\Antigravity项目\flashdesk\
             │   ├── host_handler.rs     # 被控端文件请求处理
             │   └── client_manager.rs   # 主控端队列、海外节点 PairTunnel 分流与重连生命周期管理
             ├── service\                # Windows SYSTEM 服务体系
-            │   ├── desktop.rs          # OpenInputDesktop + SetThreadDesktop 切换至 Winlogon/UAC + sas.dll SendSAS
+            │   ├── desktop.rs          # 输入桌面名查询、OpenInputDesktop + SetThreadDesktop 切换至 Winlogon/UAC（禁止用于 D3D 线程）+ sas.dll SendSAS
             │   ├── health.rs           # agent.status.json 心跳（pid/session/elevated/12s 新鲜度）+ GUI 接管判定唯一依据
             │   ├── install.rs          # SCM 安装/查询/启停/重启/卸载、IU 服务启停权限授权、SoftwareSASGeneration、ProgramData 同步
             │   └── win_service.rs      # Session 0 SCM 控制循环 + 启用 SeTcbPrivilege 后 WTSGetActiveConsoleSessionId 启动 Session 1 --agent
@@ -110,7 +111,8 @@ e:\Antigravity项目\flashdesk\
             │   ├── flow.rs             # 帧确认驱动的延迟闸门（AIMD 在途窗口 + ProbeRTT）与自适应码率（ABR），含 5M 链路仿真单测
             │   ├── viewer_session.rs   # 主控端：解码队列不丢帧、批量解码只转最新帧、FrameAck（视频通道反向）、关键帧请求限频
             │   ├── bench.rs            # --link-bench：合成桌面 + 限速中转代理的端到端基准（标记块测“抓屏→解码”延迟）
-            │   └── direct.rs           # TCP 19444 局域网直连监听与通道分流（serve_direct_connection 供基准复用）
+            │   ├── direct.rs           # TCP 19444 局域网直连监听与通道分流（serve_direct_connection 供基准复用）
+            │   └── desktop_switch_e2e.rs # （仅测试）私有桌面 + SwitchDesktop 模拟锁屏/解锁的真实会话端到端测试（坑 #22）
             └── ui\                     # egui 界面层
                 ├── theme.rs            # 强制暗色主题（不跟随系统浅色）、msyh/msyhbd 字体、色板与卡片/按钮/分段/开关/Toast 组件
                 ├── sysinfo.rs          # 服务/agent/虚拟屏/局域网 IP 状态后台轮询（2 s），UI 线程只读快照
@@ -167,7 +169,7 @@ $env:FLASHDESK_MINGW_DIR = "C:\Rust\mingw64"   # build.rs 的静态库搜索路�
 
 ### 2. 全量测试与双平台 Release 编译命令
 ```powershell
-# 1) 运行全部单元与集成测试（base-common 8 + desk-app 55 + protocol 14 + relay_e2e 7 + release-tool 2 = 86 项，含 flow.rs 的 5M 链路仿真）
+# 1) 运行全部单元与集成测试（base-common 8 + desk-app 83 + protocol 15 + relay_e2e 7 + release-tool 2 = 115 项，含 flow.rs 的 5M 链路仿真；另有 2 项会真实切换桌面/关显示器的 E2E 默认 ignored，见 TESTING.md §1）
 cargo test --workspace
 
 # 2) 编译 Windows Release（flashdesk.exe 与 flashdesk-relay.exe）
@@ -211,7 +213,7 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
 
 ---
 
-## 四、完整踩坑记录与避坑红线（Pitfalls #1–#21）
+## 四、完整踩坑记录与避坑红线（Pitfalls #1–#22）
 
 ### A. 工具链、编译与打包类
 
@@ -308,7 +310,7 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
 - **方案**（见 [crates/desk-app/src/capture/dxgi.rs](../crates/desk-app/src/capture/dxgi.rs)）：
   - **Tier 1**：先尝试 `IDXGIOutput5::DuplicateOutput1`（显式请求 `DXGI_FORMAT_B8G8R8A8_UNORM`，兼容 HDR/10-bit）；
   - **Tier 2**：回退 `IDXGIOutput1::DuplicateOutput`；
-  - **Tier 3**：初始化失败或运行时 DXGI 丢失时，`SingleCapturer` 自动无缝切换至 `GdiSingleCapturer`（`GetDC(NULL)` + `CreateDIBSection` + `BitBlt(SRCCOPY | CAPTUREBLT)` + `GetCursorInfo`/`DrawIconEx` 光标叠绘，确保 `agent_mode` 切换至 `Winlogon`/UAC 桌面后依然可用）。
+  - **Tier 3**：初始化失败或运行时 DXGI 丢失时，`SingleCapturer` 自动无缝切换至 `GdiSingleCapturer`（`GetDC(NULL)` + `CreateDIBSection` + `BitBlt(SRCCOPY | CAPTUREBLT)` + `GetCursorInfo`/`DrawIconEx` 光标叠绘）。GDI 抓的是**本线程所在桌面**，自身不再切桌面；agent 模式跟随 `Winlogon`/UAC 桌面由 `DesktopBoundCapturer` 换线程完成（坑 #22）。
   - 同时在 [host_session.rs](../crates/desk-app/src/net/host_session.rs) 补充切屏/重连分辨率变化时自动重建编码器及 `{e:#}` 完整错误链汇报。
 
 #### 坑 #9：AI 工具沙箱隔离桌面（`exebox`）下 DXGI / GDI 抓屏被拒是正常安全边界
@@ -325,6 +327,20 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
   - 在 [mf_common.rs](../crates/desk-app/src/codec/mf_common.rs) 抽出共享 `poll_event_until(..., deadline)`（`MF_EVENT_FLAG_NO_WAIT` + 1ms 让步，编码 wait_input `250ms` / wait_output `200ms`，解码 `120ms` 超时返回，杜绝死等）；
   - 在 [codec/mod.rs](../crates/desk-app/src/codec/mod.rs) 增加 `verify_encoder_produces_output()`，用真实 640×360 NV12 帧试编最多 3 帧验证确有非空码流才对外宣称该编码器可用；
   - 在 [host_session.rs](../crates/desk-app/src/net/host_session.rs) 启动/切屏/重请求关键帧后连续预热推 `6`（或 `4`）帧且每 `1s` 保活刷新 1 帧 P 帧，同时支持 H.264 连续 3 次编码错误运行时热切换 `OpenH264-SW`。
+
+#### 坑 #22：远控中被控端锁屏，输入密码解锁后画面一直停在锁屏界面；锁屏时有时一直连不上（2026-11-29 修复）
+- **现象**：① 会话中被控端锁屏（`Default` → `Winlogon`），能看到锁屏并输入密码，解锁后主控端画面一直卡在锁屏界面不变，断开重连才恢复；② 被控端锁屏时有时连接一直停在「正在连接」，用别的远控软件解锁后才连得上。
+- **根因**（1、2 为现象 ① 的根因，虚拟机实测可稳定复现；3 为现象 ② 的**推断，虚拟机未复现**）：
+  1. **一个已经创建过 D3D/DXGI 对象的线程，`SetThreadDesktop` 换桌面后，在这个线程上新建的 DXGI 复制永远无效**：`AcquireNextFrame` 每次都立即返回 `DXGI_ERROR_ACCESS_LOST (0x887A0026)`，旧代码每 33 ms 重建一次、不出帧也不降级 GDI，主控端画面冻在切换前最后一帧。换回原桌面也一样坏（解锁后同样冻住）。而「新线程先挂到目标桌面、再碰 D3D」完全正常——这就是「断开重连就好」的原因（重连 = 新的抓屏线程）。微软官方 Desktop Duplication 示例在桌面切换时也是重建线程而不是原地重建。
+  2. 旧代码的 `DxgiSingleCapturer::rebuild()` 恰好在抓屏线程上先 `sync_thread_to_input_desktop()`（`SetThreadDesktop`）再重建，必然触发 1；GDI 回退每帧也在同一线程上切桌面。
+  3. **（推断，待真机验证）** 主控端收到首帧前一直显示「正在连接」且不转发键鼠（代码确定）；被控端只要不出首帧，主控端就无限转圈，连唤醒屏幕的输入都发不过去。锁屏状态下新建连接本身走的是新线程，不受 1 影响（虚拟机上新旧代码都能出首帧），所以「有时一直连不上」最可能的触发是：锁屏 1 分钟后系统默认熄屏，DWM 不再合成，DXGI 一直不出首帧（虚拟机关显示器不影响 DXGI，无法复现）。其他未排除的可能：Modern Standby 熄屏后 `--agent` 进程被挂起或网卡待机；熄屏时显示输出被移除导致 `enumerate_monitors` 失败、会话直接结束。真机取证见 [TESTING.md](TESTING.md) §6。
+- **方案（已落地）**：
+  - [capture/mod.rs](../crates/desk-app/src/capture/mod.rs) `DesktopBoundCapturer`（仅 agent 模式）：真实 DXGI/GDI 抓屏器放在**绑定单一桌面的工作线程**上，线程启动时先 `SetThreadDesktop` 到输入桌面再打开抓屏器；每 200 ms（或工作线程返回 `Reacquired` 时立即）比对输入桌面名，一变就结束旧线程（等 ≤ 500 ms 释放 D3D 对象后再建新的，防同一输出重复复制）、起新线程，并向抓屏循环返回 `Reacquired` 强制关键帧。新线程挂不上输入桌面时退避 2 s，不会 5 次/秒地反复起线程。
+  - [capture/dxgi.rs](../crates/desk-app/src/capture/dxgi.rs)：DXGI 新建/`rebuild()` 与 GDI 回退**都不再切桌面**（工作线程只在碰 DXGI 之前挂一次桌面，保证「线程实际桌面 == 记录的桌面」）；agent 模式下 DXGI 丢失且输入桌面已离开本线程时不原地重建/降级，直接返回 `Reacquired` 交给 `DesktopBoundCapturer` 换线程；「复制丢失」日志 5 s 限频。
+  - 针对推断 3 的加固（单屏模式，普通 GUI 被控同样生效）：新建复制 500 ms 仍无首帧时用一次 GDI 截图垫底（宽高与 DXGI 不一致或截图失败则发黑帧），保证主控端能连上、键鼠能把熄屏唤醒；熄屏时主控端可能先看到黑屏或旧画面。全景模式本来就会发出（黑底）合成帧，不走垫底。
+  - [service/desktop.rs](../crates/desk-app/src/service/desktop.rs)：新增 `input_desktop_name()` / `thread_desktop_name()` / `input_desktop_moved_away()`。
+- **验证**：`net::desktop_switch_e2e`（默认 ignored，需 `FLASHDESK_DESKTOP_SWITCH_E2E=1`）用私有桌面 + `SwitchDesktop` 模拟锁屏/解锁，驱动真实 agent 模式会话（DXGI 抓屏 → 编码 → Noise → 解码）：会话中锁/解锁 3 轮 + 锁屏状态下新建连接后解锁，锁屏桌面上改色、解锁后中央色块改色都必须到达主控端（只看单帧会被旧线程的过渡帧蒙过去）。旧代码 17/21 项失败（只有「锁屏状态新建连接」这种新线程场景能过，解锁后照样冻住），新代码连跑 3 次均 21/21 通过（跟随 40–140 ms，0 次 DXGI 丢失循环、0 次 GDI 降级；agent 路径稳态 30 fps / 抓屏 4 ms）。`capture::dxgi::tests` 锁定「无首帧超时垫底」策略。**未实测**：真机 `Winlogon` 安全桌面（SYSTEM agent）；现象 ② 的真实触发（熄屏不出首帧只是推断，垫底整条链路没有在真实「DXGI 不出帧」场景下跑过）；多屏全景 + 锁屏；硬件编码器路径。
+- **红线**：**严禁在已经创建过 D3D/DXGI 对象的线程上调用 `SetThreadDesktop` / `sync_thread_to_input_desktop()`**；agent 模式抓屏跟随桌面只能换新线程（`DesktopBoundCapturer`）。改动抓屏/桌面切换后必须跑 `desktop_switch_e2e`（会真实切换桌面数秒，只能在普通交互桌面运行，不能在沙箱桌面里跑，见坑 #9）。
 
 ---
 
