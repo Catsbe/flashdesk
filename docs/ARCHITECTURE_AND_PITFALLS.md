@@ -1,6 +1,6 @@
 # FlashDesk 架构设计、开发约束与踩坑交接文档
 
-> 本文档面向后续接手维护、排错与扩展开发 **FlashDesk** 的 AI Agent 及人类开发者，完整记录已定稿的系统架构、模块职责、工具链与打包规范，以及开发和真机联调过程中实际踩过并已解决的全部核心问题（Pitfalls #1–#22）。
+> 本文档面向后续接手维护、排错与扩展开发 **FlashDesk** 的 AI Agent 及人类开发者，完整记录已定稿的系统架构、模块职责、工具链与打包规范，以及开发和真机联调过程中实际踩过并已解决的全部核心问题（Pitfalls #1–#23）。
 > **安装程序与自动更新架构详述见：[AUTO_UPDATE_AND_INSTALLER.md](AUTO_UPDATE_AND_INSTALLER.md)。**
 
 ---
@@ -104,6 +104,7 @@ e:\Antigravity项目\flashdesk\
             │   ├── install.rs          # SCM 安装/查询/启停/重启/卸载、IU 服务启停权限授权、SoftwareSASGeneration、ProgramData 同步
             │   └── win_service.rs      # Session 0 SCM 控制循环 + 启用 SeTcbPrivilege 后 WTSGetActiveConsoleSessionId 启动 Session 1 --agent
             ├── vdd\mod.rs              # Parsec VDD SetupAPI/IOCTL 增删与 100ms 心跳、Virtual-Display-Driver/OrayIddDriver 检测、ChangeDisplaySettingsExW
+            ├── win32_raw.rs            # 绕开 windows 0.58 只读指针封装的 Win32 声明（卷标 / 窗口标题 / 服务状态，坑 #23）
             ├── net\                    # 会话网络层
             │   ├── mod.rs              # connect_and_auth_relay 握手
             │   ├── relay_client.rs     # Presence 保活与 IncomingChannel 分派（10s Noise 握手超时）
@@ -169,7 +170,7 @@ $env:FLASHDESK_MINGW_DIR = "C:\Rust\mingw64"   # build.rs 的静态库搜索路�
 
 ### 2. 全量测试与双平台 Release 编译命令
 ```powershell
-# 1) 运行全部单元与集成测试（base-common 8 + desk-app 83 + protocol 15 + relay_e2e 7 + release-tool 2 = 115 项，含 flow.rs 的 5M 链路仿真；另有 2 项会真实切换桌面/关显示器的 E2E 默认 ignored，见 TESTING.md §1）
+# 1) 运行全部单元与集成测试（base-common 8 + desk-app 86 + protocol 15 + relay_e2e 7 + release-tool 2 = 118 项，含 flow.rs 的 5M 链路仿真；另有 2 项会真实切换桌面/关显示器的 E2E 默认 ignored，见 TESTING.md §1）
 cargo test --workspace
 
 # 2) 编译 Windows Release（flashdesk.exe 与 flashdesk-relay.exe）
@@ -213,7 +214,7 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
 
 ---
 
-## 四、完整踩坑记录与避坑红线（Pitfalls #1–#22）
+## 四、完整踩坑记录与避坑红线（Pitfalls #1–#23）
 
 ### A. 工具链、编译与打包类
 
@@ -237,6 +238,16 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
 #### 坑 #4：Linux 一键部署脚本绝不可写入 CRLF (`\r\n`)
 - **现象**：在 Windows 编辑器改写 `deploy/deploy-relay.sh` 若带上 `\r`，上传到 Ubuntu 后执行会报错 `bash: $'\r': command not found`。
 - **方案**：编辑后必须校验 `deploy/deploy-relay.sh` 中字节 `0x0D` 数量严格等于 `0`，并用 `D:\Git\bin\bash.exe -n` 做静态语法校验。
+
+#### 坑 #23：`windows` 0.58 部分 Win32 封装用只读指针传写入缓冲区，Release 下可能读回全 0（2026-11-28 发现，11-29 补全）
+- **现象**：v0.1.4–v0.1.5 远控大小写锁同步失效：被控端 `GetKeyboardState` 在 Release 下读回的锁定键状态恒为 `(false, false, false)`，Debug 单测一直通过。
+- **根因**：`windows` 0.58 的一批封装签名拿 `&mut` 缓冲区，却把 `.as_ptr()`（从共享借用派生的只读指针）`transmute` 成 `*mut` 交给系统去写，属于未定义行为；`opt-level = 3` 下编译器可以假设缓冲区没被改，`GetKeyboardState` 的读取被优化成了常量 0。同类写法本项目还用到了 `GetVolumeInformationW`（盘符卷标）、`GetWindowTextW`（托盘找主窗口）、`QueryServiceStatusEx`（服务状态）、`SHGetFolderPathW`（安装器 / 卸载器）。2026-11-29 实测：后四个在当前 Release 构建下都能正确读回，**没有表现出问题，但不受保证**。
+- **方案（已落地）**：
+  - `GetKeyboardState`：[input/win_input.rs](../crates/desk-app/src/input/win_input.rs) 自行声明 `extern "system"`，以 `as_mut_ptr()` 传参（v0.1.6）。
+  - 核心程序里的另外三处：集中到 [win32_raw.rs](../crates/desk-app/src/win32_raw.rs)，用 `*mut` 参数声明 + `as_mut_ptr()`；服务状态直接填 `SERVICE_STATUS_PROCESS` 结构体，同时消除了原来把 `[u8; N]`（对齐 1）强转为 `&SERVICE_STATUS_PROCESS`（对齐 4）的另一处未定义行为。
+  - 基座（`flashdesk-uninstall` 的 `QueryServiceStatusEx` / `SHGetFolderPathW`）与安装器（同两处）**未改**：基座按红线 11 几乎永不改动，安装器改动需重新打包，且实测未表现。下次因其他原因改动这两处时一并替换。
+- **验证**：`win32_raw::tests` 3 项在 Debug / Release 下都通过（系统盘文件系统名、EventLog 服务状态、窗口标题 + `tray::find_main_window_hwnd` 均要求读回真实值）；GUI 端到端「关闭缩到托盘 → 第二个实例唤回主窗口」修复版通过，把 `window_text` 故意改成返回空串的对照版失败。因为旧写法当前不出问题，做不出「旧版失败、新版通过」的对照，这些测试是防编译器行为变化的回归守卫。
+- **红线**：调用会**写调用方缓冲区**的 Win32 API 前，先看 `windows` crate 里该封装的源码；参数是 `.as_ptr()` / `as_deref()…as_ptr()` 的不用，改在 `win32_raw.rs` 自行声明。FFI 读缓冲区相关的测试必须 `cargo test --release` 也跑。
 
 ---
 

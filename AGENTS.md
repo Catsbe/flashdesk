@@ -17,7 +17,7 @@
 
 ---
 
-## 2. 十二条不可打破的架构红线（踩坑血泪总结）
+## 2. 十三条不可打破的架构红线（踩坑血泪总结）
 1. **禁止在 GUI 主线程初始化 COM MTA / Media Foundation**：`winit` 依赖 COM STA (`OleInitialize`)，冲突必 panic `RPC_E_CHANGED_MODE`。保留 [crates/desk-app/src/codec/mod.rs](crates/desk-app/src/codec/mod.rs) 中独立线程 `flashdesk-codec-probe` 的隔离机制；安装器创建快捷方式（`IShellLinkW`）同样必须隔离到短生命周期 STA 线程。
 2. **禁止切换回 `eframe` 的 `wgpu` Vulkan 后端**：双显卡 / Intel 核显 Vulkan (`Unrecognized present mode 1000361000`) 会导致整窗黑白色块撕裂与断开后剧烈闪烁。必须保留 [crates/desk-app/Cargo.toml](crates/desk-app/Cargo.toml) 与 [crates/installer/Cargo.toml](crates/installer/Cargo.toml) 中的 `features = ["default_fonts", "glow"]`。
 3. **保持单文件零外部 DLL**：保留 [.cargo/config.toml](.cargo/config.toml) `CXXSTDLIB = ""` 与 `build.rs` 静态组链接，每次改动后必须用 `objdump -p` 对**所有**发布 EXE（含基座、安装器、发版 CLI）确认零 `libstdc++-6.dll` / `libwinpthread-1.dll` / `libgcc_s_seh-1.dll`。
@@ -33,6 +33,7 @@
 10. **中转端交互通道（Control/Video）保持小缓冲**：`copy_bidirectional` 32 KB + Linux `TCP_NOTSENT_LOWAT` 16 KB；只有 File / Update 通道用 512 KB。改动抓屏/编解码/传输/流控后必须跑 `flashdesk.exe --link-bench`（见第 3 节）。
 11. **严格保持轻量基座隔离（`base-common` / `base-runtime`）**：基座 crate 严禁引入 `tokio`、`snow`、`ed25519-dalek`、`eframe`、`openh264` 或 `protocol`，保证基座体积极简且几乎永不改动；一切联网更新、差量合成与验签都在核心版本槽 `flashdesk-core.exe` 中完成；安装器绝不默认安装虚拟显示器驱动（VDD）。
 12. **严禁在已经创建过 D3D/DXGI 对象的线程上 `SetThreadDesktop`（`sync_thread_to_input_desktop()`）**（坑 #22）：这样的线程换桌面后 DXGI 复制永远 `ACCESS_LOST`，锁屏/解锁后画面冻住直到重连。agent 模式抓屏跟随 `Default` ↔ `Winlogon` 只能靠 [crates/desk-app/src/capture/mod.rs](crates/desk-app/src/capture/mod.rs) 的 `DesktopBoundCapturer` 换新线程（先挂桌面、再碰 D3D）；`DxgiSingleCapturer::rebuild()` 不得切桌面。改动抓屏/桌面切换后必须在普通交互桌面跑 `desktop_switch_e2e`（见 [docs/TESTING.md](docs/TESTING.md) §1）。
+13. **不用 `windows` 0.58 里「用只读指针传写入缓冲区」的封装**（坑 #23）：调用会写调用方缓冲区的 Win32 API 前，先看封装源码；参数是 `.as_ptr()` / `as_deref()…as_ptr()` 的（如 `GetKeyboardState`、`GetVolumeInformationW`、`GetWindowTextW`、`QueryServiceStatusEx`、`SHGetFolderPathW`），改在 [crates/desk-app/src/win32_raw.rs](crates/desk-app/src/win32_raw.rs) 自行声明 `*mut` 参数。FFI 读缓冲区相关的测试必须 `cargo test --release` 也跑一遍（Debug 会掩盖这类问题）。
 
 ---
 

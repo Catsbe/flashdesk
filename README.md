@@ -4,7 +4,7 @@
 目标是在无第三方限速、无账号体系的前提下替代向日葵 / ToDesk，适合自用及多台常用电脑之间长期互连。
 
 > 本仓库为个人自用项目。架构定稿、工具链硬约束与全部真机踩坑记录见
-> [docs/ARCHITECTURE_AND_PITFALLS.md](docs/ARCHITECTURE_AND_PITFALLS.md)（Pitfalls #1–#22），
+> [docs/ARCHITECTURE_AND_PITFALLS.md](docs/ARCHITECTURE_AND_PITFALLS.md)（Pitfalls #1–#23），
 > 安装包与热更新体系见 [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md)，
 > AI / 新人接手必读 [AGENTS.md](AGENTS.md)。
 
@@ -88,8 +88,8 @@ cargo build --release -p relay-server --target x86_64-unknown-linux-musl
 
 ## 文档
 
-- [AGENTS.md](AGENTS.md) — 接手速查红线（工具链、十二条架构红线、验收命令）
-- [docs/ARCHITECTURE_AND_PITFALLS.md](docs/ARCHITECTURE_AND_PITFALLS.md) — 完整架构与 Pitfalls #1–#22
+- [AGENTS.md](AGENTS.md) — 接手速查红线（工具链、十三条架构红线、验收命令）
+- [docs/ARCHITECTURE_AND_PITFALLS.md](docs/ARCHITECTURE_AND_PITFALLS.md) — 完整架构与 Pitfalls #1–#23
 - [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) — 安装包、轻量稳定基座与二进制差量自动更新设计
 - [docs/TESTING.md](docs/TESTING.md) — 测试指南：项目目录与 `D:\Rust` 工具链分开的路径约定、自动化测试、打包审计、`--self-test`、`--link-bench` 基准解读、真机联调清单
 - [deploy/README.md](deploy/README.md) — Ubuntu 中转部署与运维

@@ -13,13 +13,12 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-    StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, StartServiceW, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
     SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
-    SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -72,26 +71,11 @@ pub fn query_service_state() -> ServiceState {
         match OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SERVICE_QUERY_STATUS) {
             Ok(svc) => {
                 let _svc_guard = ScHandleGuard(svc);
-                let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
-                let mut needed = 0u32;
-                if QueryServiceStatusEx(
-                    svc,
-                    SC_STATUS_PROCESS_INFO,
-                    Some(&mut buf),
-                    &mut needed,
-                )
-                .is_ok()
-                {
-                    let status = &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
-                    if status.dwCurrentState == SERVICE_RUNNING {
-                        ServiceState::Running
-                    } else if status.dwCurrentState == SERVICE_STOPPED {
-                        ServiceState::Stopped
-                    } else {
-                        ServiceState::Unknown
-                    }
-                } else {
-                    ServiceState::Unknown
+                // Not the `windows` wrapper (read-only buffer pointer, see win32_raw).
+                match crate::win32_raw::query_service_status(svc).map(|s| s.dwCurrentState) {
+                    Some(SERVICE_RUNNING) => ServiceState::Running,
+                    Some(SERVICE_STOPPED) => ServiceState::Stopped,
+                    _ => ServiceState::Unknown,
                 }
             }
             Err(e) => {
@@ -287,15 +271,9 @@ pub fn install_and_start_service(source_cfg: Option<&Path>) -> Result<()> {
 fn wait_for_service_stopped(svc: SC_HANDLE, max_wait: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + max_wait;
     loop {
-        let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
-        let mut needed = 0u32;
-        if unsafe { QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed) }
-            .is_ok()
-        {
-            let st = unsafe { &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS) };
-            if st.dwCurrentState == SERVICE_STOPPED {
-                return true;
-            }
+        let state = crate::win32_raw::query_service_status(svc).map(|s| s.dwCurrentState);
+        if state == Some(SERVICE_STOPPED) {
+            return true;
         }
         if std::time::Instant::now() >= deadline {
             return false;

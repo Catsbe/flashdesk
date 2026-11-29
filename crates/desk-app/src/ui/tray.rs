@@ -26,7 +26,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows,
-    FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextW, LoadIconW,
+    FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetMenuDefaultItem, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY,
     CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION, IsWindow, IsWindowVisible,
@@ -130,15 +130,11 @@ pub fn encode_tip(text: &str) -> [u16; 128] {
 /// Finds the root `FlashDesk` window `HWND` on the calling GUI thread.
 pub fn find_main_window_hwnd() -> isize {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut title = [0u16; 128];
-        let len = GetWindowTextW(hwnd, &mut title);
-        if len > 0 {
-            let text = String::from_utf16_lossy(&title[..len as usize]);
-            if text.contains("FlashDesk") {
-                let out = &mut *(lparam.0 as *mut isize);
-                *out = hwnd.0 as isize;
-                return FALSE;
-            }
+        // Not the `windows` GetWindowTextW wrapper: it passes the buffer read-only (see win32_raw).
+        if crate::win32_raw::window_text(hwnd).contains("FlashDesk") {
+            let out = &mut *(lparam.0 as *mut isize);
+            *out = hwnd.0 as isize;
+            return FALSE;
         }
         TRUE
     }

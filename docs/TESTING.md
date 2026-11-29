@@ -46,11 +46,15 @@ Set-Location $Proj
 cargo test --workspace
 ```
 
-预期共 **115 项全部 ok**（另有 2 项 ignored，见下方「锁屏 / 解锁端到端」）：
+预期共 **118 项全部 ok**（另有 2 项 ignored，见下方「锁屏 / 解锁端到端」）。改动 Win32 FFI（缓冲区读写、`unsafe` 状态探测）后，再用 Release 跑一遍 desk-app，Debug 会掩盖这类未定义行为（坑 #23）：
+
+```powershell
+cargo test -p desk-app --release
+```
 
 | 测试集 | 数量 | 覆盖内容 |
 |---|---|---|
-| desk-app | 83 | `net::flow` 的 5M 链路仿真；颜色转换与旧标量实现逐字节一致；缩放与分辨率上限；精确等待；基准标记块；文件传输；剪贴板；远控键盘快捷键转发（Ctrl+C/V/X 等被 egui 吞掉的按下，坑 #21）；锁定键同步；剪贴板文字大小上限；托盘与单实例；已吊销设备删除与黑名单保留；DXGI 无首帧时 GDI 垫底（坑 #22） |
+| desk-app | 86 | `net::flow` 的 5M 链路仿真；颜色转换与旧标量实现逐字节一致；缩放与分辨率上限；精确等待；基准标记块；文件传输；剪贴板；远控键盘快捷键转发（Ctrl+C/V/X 等被 egui 吞掉的按下，坑 #21）；锁定键同步；剪贴板文字大小上限；托盘与单实例；已吊销设备删除与黑名单保留；DXGI 无首帧时 GDI 垫底（坑 #22）；win32_raw 的 Win32 调用读回真实值（卷标 / 窗口标题 / 服务状态，坑 #23） |
 | protocol | 15 | `control_msg_variant_indices_are_stable` 与 `relay_enum_variant_indices_are_stable`；`FLDP` 二进制差量与压缩往返；更新清单 Ed25519 验签与 semver |
 | base-common | 8 | 安装布局探测；原子 JSON 写；`SwitchRequest` 与 15s 看门狗转正/回滚拉黑；旧版本槽清理；`SERVICE_INTERACTIVE_CONTROL_SDDL`；图标 RGBA 绘制 |
 | relay_e2e | 7 | 中转端端到端（含 `UpdateChannel` 根签发布/分块下载与 `CheckUpdateNow` 远程触发） |

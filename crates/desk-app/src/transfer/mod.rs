@@ -23,7 +23,7 @@ use windows::Win32::Security::{
     LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
     TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Diagnostics::Debug::{
     SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
@@ -465,23 +465,10 @@ fn enumerate_drives() -> Vec<FileEntry> {
         let should_query_vol = matches!(drive_type, DRIVE_FIXED | DRIVE_RAMDISK)
             || (drive_type == DRIVE_REMOVABLE && !matches!(letter, 'A' | 'B'));
 
+        // Not the `windows` wrapper: it passes the label buffer as a read-only pointer (UB,
+        // see win32_raw).
         let volume_name = if should_query_vol {
-            let mut vol_buf = [0u16; 260];
-            unsafe {
-                GetVolumeInformationW(
-                    PCWSTR(root_w.as_ptr()),
-                    Some(&mut vol_buf),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .ok()
-            .map(|()| {
-                let end = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
-                String::from_utf16_lossy(&vol_buf[..end])
-            })
+            crate::win32_raw::volume_label_and_fs(&root_w).map(|(label, _fs)| label)
         } else {
             None
         };

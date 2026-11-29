@@ -12,6 +12,7 @@ mod transfer;
 mod ui;
 mod update;
 mod vdd;
+mod win32_raw;
 
 use anyhow::Result;
 use capture::dxgi::{CaptureOutcome, ScreenCapturer};
