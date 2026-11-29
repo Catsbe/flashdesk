@@ -65,6 +65,52 @@ pub struct RemoteViewState {
     last_synced_remote_dir: String,
     selected_file_relay_id: Option<String>,
     drop_notice: Option<String>,
+    memory_log: MemoryLog,
+}
+
+/// Logs process memory when a session starts and once a minute while it is shown, so a leak
+/// shows up in `flashdesk.log` long before the process runs out of memory (pitfall #24).
+struct MemoryLog {
+    since: std::time::Instant,
+    pictures: u64,
+    logged_start: bool,
+}
+
+impl MemoryLog {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            pictures: 0,
+            logged_start: false,
+        }
+    }
+
+    fn tick(&mut self) {
+        if !self.logged_start {
+            self.logged_start = true;
+            log_viewer_memory("session start", None);
+        }
+        if self.since.elapsed() >= Self::INTERVAL {
+            log_viewer_memory("periodic", Some(self.pictures));
+            self.pictures = 0;
+            self.since = std::time::Instant::now();
+        }
+    }
+}
+
+fn log_viewer_memory(what: &str, pictures_last_min: Option<u64>) {
+    let Some((private, working_set)) = crate::win32_raw::process_memory() else {
+        return;
+    };
+    let (private_mb, ws_mb) = (private / (1024 * 1024), working_set / (1024 * 1024));
+    match pictures_last_min {
+        Some(n) => tracing::info!(
+            "viewer memory ({what}): private={private_mb} MB working_set={ws_mb} MB pictures_last_min={n}"
+        ),
+        None => tracing::info!("viewer memory ({what}): private={private_mb} MB working_set={ws_mb} MB"),
+    }
 }
 
 impl RemoteViewState {
@@ -100,6 +146,7 @@ impl RemoteViewState {
             last_synced_remote_dir: String::new(),
             selected_file_relay_id: initial_file_relay_id,
             drop_notice: None,
+            memory_log: MemoryLog::new(),
         }
     }
 
@@ -164,6 +211,7 @@ pub fn render_remote_view(
     if let Some(frame) = session.latest_frame.lock().unwrap().take() {
         // Already converted to egui's pixel format on the decode thread: just upload.
         let image: ColorImage = frame.image;
+        state.memory_log.pictures += 1;
         match &mut state.texture {
             Some(tex) if state.tex_dims == (frame.width, frame.height) => {
                 tex.set(image, TextureOptions::LINEAR);
@@ -178,6 +226,8 @@ pub fn render_remote_view(
             }
         }
     }
+
+    state.memory_log.tick();
 
     if ctx.input(|i| i.key_pressed(Key::F11)) {
         state.fullscreen = !state.fullscreen;

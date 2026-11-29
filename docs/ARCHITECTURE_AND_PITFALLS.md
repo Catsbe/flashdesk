@@ -1,6 +1,6 @@
 # FlashDesk 架构设计、开发约束与踩坑交接文档
 
-> 本文档面向后续接手维护、排错与扩展开发 **FlashDesk** 的 AI Agent 及人类开发者，完整记录已定稿的系统架构、模块职责、工具链与打包规范，以及开发和真机联调过程中实际踩过并已解决的全部核心问题（Pitfalls #1–#23）。
+> 本文档面向后续接手维护、排错与扩展开发 **FlashDesk** 的 AI Agent 及人类开发者，完整记录已定稿的系统架构、模块职责、工具链与打包规范，以及开发和真机联调过程中实际踩过并已解决的全部核心问题（Pitfalls #1–#24）。
 > **安装程序与自动更新架构详述见：[AUTO_UPDATE_AND_INSTALLER.md](AUTO_UPDATE_AND_INSTALLER.md)。**
 
 ---
@@ -214,7 +214,7 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
 
 ---
 
-## 四、完整踩坑记录与避坑红线（Pitfalls #1–#23）
+## 四、完整踩坑记录与避坑红线（Pitfalls #1–#24）
 
 ### A. 工具链、编译与打包类
 
@@ -248,6 +248,20 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
   - 基座（`flashdesk-uninstall` 的 `QueryServiceStatusEx` / `SHGetFolderPathW`）与安装器（同两处）**未改**：基座按红线 11 几乎永不改动，安装器改动需重新打包，且实测未表现。下次因其他原因改动这两处时一并替换。
 - **验证**：`win32_raw::tests` 3 项在 Debug / Release 下都通过（系统盘文件系统名、EventLog 服务状态、窗口标题 + `tray::find_main_window_hwnd` 均要求读回真实值）；GUI 端到端「关闭缩到托盘 → 第二个实例唤回主窗口」修复版通过，把 `window_text` 故意改成返回空串的对照版失败。因为旧写法当前不出问题，做不出「旧版失败、新版通过」的对照，这些测试是防编译器行为变化的回归守卫。
 - **红线**：调用会**写调用方缓冲区**的 Win32 API 前，先看 `windows` crate 里该封装的源码；参数是 `.as_ptr()` / `as_deref()…as_ptr()` 的不用，改在 `win32_raw.rs` 自行声明。FFI 读缓冲区相关的测试必须 `cargo test --release` 也跑。
+
+#### 坑 #24：远控 1 小时左右主控端无提示闪退——每帧新建线程，在 NVIDIA 机器的界面进程里每个线程漏约 70 KB（2026-11-29 定位）
+- **现象**：v0.1.1–v0.1.7 远控 44～194 分钟后，主控端连托盘图标一起消失，没有任何弹窗。事件查看器里是 `Application Error`，异常码 `0xc0000409`，出错模块 `flashdesk-core.exe` 本身。采集到的私有内存 55 分钟从 6 MB 涨到 43 GB（约 13～29 MB/s），stderr 最后一句是 `memory allocation of 8294400 bytes failed`（正好一帧 1080p RGBA）。
+- **根因**：
+  - 像素转换（NV12/I420→RGBA、BGRA→NV12、缩放）每帧用 `std::thread::scope` 新建最多 7 个线程，约每秒 400 个。
+  - 在用户的 NVIDIA 机器（RTX 5060 Ti，驱动 32.0.16.2114）上，**带界面的进程**每新建一个线程就漏约 70 KB，折合每帧约 0.5 MB。具体是哪个只在界面进程里加载的 DLL 不释放线程数据（推断是 OpenGL 驱动，也可能是输入法等注入 DLL）没有实证。
+  - `0xc0000409` 是 Rust 内存分配失败后的 `abort`（`__fastfail(7)`，反汇编确认崩溃点在 `rust_oom`），不经过 panic 钩子，所以没有弹窗；GUI 进程又没有 stderr，那句 `memory allocation ... failed` 也无处可写。
+- **排除过程（都在用户主控端实测）**：基准测试（同样的解码和转换、不带界面）不漏；纹理上传改成原地覆盖或完全不上传，照漏；主页以 180 fps 空转不漏；换 OpenH264 解码器照漏；虚拟机上走本机中转不漏。决定性对照：主页空转、每帧额外新建 1 个空线程 → 漏（约 70 KB/线程）；远控时转换改单线程 → 3 分钟内存平稳、59 fps。
+- **方案（已落地）**：
+  - [codec/mod.rs](../crates/desk-app/src/codec/mod.rs) 的 `run_jobs` 改在常驻的 rayon 线程池 `convert_pool()` 上执行（最多 8 个线程，名为 `flashdesk-convert-N`；建池失败就在调用线程上顺序执行）。主控端解码后的转换、被控端编码前的转换和缩放都走这里。
+  - 进程没有 stderr 时，把 stderr 指向日志文件（`main.rs` 的 `route_stderr_to_log`），内存分配失败和 panic 的原话会进 `flashdesk.log` / `flashdesk-agent.log` / `flashdesk-service.log`。
+  - 远控时每分钟在日志里记一次进程内存和帧数（`viewer memory (...)`），会话开始时记下所用解码器（`viewer decoder: ...`）。
+- **验证**：`codec::tests::conversion_jobs_reuse_pool_threads_instead_of_spawning_per_call`（200 次 × 8 个任务，实际用到的线程不得超过 9 个），`stderr_log_tests`（子进程模拟无 stderr 的 GUI 进程并触发真实的内存分配失败路径，日志里必须出现原话），`win32_raw::tests::process_memory_*`，Debug / Release 都通过。**待做**：用旧的 `run_jobs` 跑一次线程复用单测、确认它会失败；在用户主控端用 rayon 版正常远控 20～30 分钟，看日志里的内存是否平稳。
+- **红线**：每帧或高频路径上**禁止新建线程**（包括 `std::thread::scope`、`thread::spawn`），并行工作一律放进常驻线程池（转换用 `convert_pool()`）。排查内存问题先看日志里的 `viewer memory` 行。
 
 ---
 

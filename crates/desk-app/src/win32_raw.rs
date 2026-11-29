@@ -31,6 +31,47 @@ extern "system" {
     ) -> BOOL;
 }
 
+/// `PROCESS_MEMORY_COUNTERS_EX` (psapi.h). Declared here so the `windows` crate does not need the
+/// `Win32_System_ProcessStatus` feature for one call.
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    #[link_name = "GetCurrentProcess"]
+    fn raw_get_current_process() -> isize;
+    #[link_name = "K32GetProcessMemoryInfo"]
+    fn raw_get_process_memory_info(
+        process: isize,
+        counters: *mut ProcessMemoryCountersEx,
+        cb: u32,
+    ) -> BOOL;
+}
+
+/// `(private bytes, working set)` of this process, in bytes. Private bytes is what Task Manager's
+/// "Commit size" shows and what runs out when the process leaks.
+pub fn process_memory() -> Option<(u64, u64)> {
+    let mut c = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { raw_get_process_memory_info(raw_get_current_process(), &mut c, c.cb) }.as_bool();
+    ok.then_some((c.private_usage as u64, c.working_set_size as u64))
+}
+
 #[link(name = "user32")]
 extern "system" {
     #[link_name = "GetWindowTextW"]
@@ -155,6 +196,20 @@ mod tests {
             assert_eq!(title, "FlashDesk title probe");
             assert_eq!(found, hwnd.0 as isize);
         }
+    }
+
+    #[test]
+    fn process_memory_reads_back_and_tracks_a_large_allocation() {
+        let (private_before, ws_before) = process_memory().expect("K32GetProcessMemoryInfo failed");
+        assert!(private_before > 0 && ws_before > 0, "counters not read back");
+        // Commit 64 MiB and touch it: private bytes must grow by about that much.
+        let block = vec![1u8; 64 * 1024 * 1024];
+        let (private_after, _) = process_memory().expect("K32GetProcessMemoryInfo failed");
+        assert!(
+            private_after >= private_before + 48 * 1024 * 1024,
+            "private bytes did not follow a 64 MiB allocation: {private_before} -> {private_after}"
+        );
+        drop(std::hint::black_box(block));
     }
 
     #[test]

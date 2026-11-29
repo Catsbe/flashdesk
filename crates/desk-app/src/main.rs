@@ -41,9 +41,10 @@ use tracing_subscriber::EnvFilter;
 use ui::app::FlashDeskApp;
 use vdd::detect_vdd_status;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::Console::{
-    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+    STD_OUTPUT_HANDLE,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -209,6 +210,7 @@ fn init_logging(log_path: Option<&std::path::Path>) {
             }
         }
         if let Some(file) = open_log_file(path) {
+            route_stderr_to_log(path);
             let shared = std::sync::Arc::new(std::sync::Mutex::new(file));
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -221,6 +223,37 @@ fn init_logging(log_path: Option<&std::path::Path>) {
         }
     }
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+/// GUI, service and agent processes start without a stderr, so the runtime's own last words went
+/// nowhere: "memory allocation of N bytes failed" right before an out-of-memory abort (which
+/// bypasses the panic hook and shows no dialog), and the default panic message. Point stderr at
+/// the log file when nothing else receives it (pitfall #24). A console or redirected stderr is
+/// left alone.
+fn route_stderr_to_log(path: &std::path::Path) {
+    let has_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) }
+        .map(|h| !h.is_invalid() && !h.0.is_null())
+        .unwrap_or(false);
+    if has_stderr {
+        return;
+    }
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+    else {
+        return;
+    };
+    // Deliberately never closed: stderr has to stay valid for the whole process lifetime.
+    let raw = file.into_raw_handle();
+    unsafe {
+        let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(raw));
+    }
 }
 
 /// Opens the log for APPEND with full sharing so (a) history survives restarts instead of being
@@ -850,4 +883,60 @@ fn verify_codec_pipeline(
     anyhow::ensure!(encoded_bytes > 0, "{} produced 0 encoded bytes", enc.backend_name());
     anyhow::ensure!(decoded_ok > 0, "{} produced 0 decoded frames", dec.backend_name());
     Ok(())
+}
+
+#[cfg(test)]
+mod stderr_log_tests {
+    use super::*;
+
+    const CHILD_ENV: &str = "FLASHDESK_TEST_STDERR_LOG";
+
+    /// Child half of `out_of_memory_message_reaches_the_log` (does nothing in a normal run):
+    /// behaves like a GUI process without stderr, routes stderr to the log, then goes through the
+    /// runtime's real out-of-memory path, which aborts the process.
+    #[test]
+    fn stderr_routing_child() {
+        let Some(path) = std::env::var_os(CHILD_ENV) else {
+            return;
+        };
+        unsafe {
+            let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(std::ptr::null_mut()));
+        }
+        route_stderr_to_log(std::path::Path::new(&path));
+        std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(8_294_400, 1).unwrap());
+    }
+
+    #[test]
+    fn out_of_memory_message_reaches_the_log() {
+        let dir = std::env::temp_dir().join(format!("fd-stderr-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("flashdesk.log");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stderr_log_tests::stderr_routing_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, &log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("failed to start the child test process");
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!status.success(), "the child should have aborted on out-of-memory");
+        assert!(
+            text.contains("memory allocation of 8294400 bytes failed"),
+            "the out-of-memory message did not reach the log: {text:?}"
+        );
+    }
+
+    #[test]
+    fn existing_stderr_is_left_alone() {
+        // The test runner gives this process a real stderr: nothing may be opened or redirected.
+        let path = std::env::temp_dir().join(format!("fd-stderr-untouched-{}.log", std::process::id()));
+        route_stderr_to_log(&path);
+        assert!(!path.exists(), "stderr was redirected although one already existed");
+    }
 }

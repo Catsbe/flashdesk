@@ -261,12 +261,20 @@ pub fn create_decoder(codec: VideoCodec) -> Result<Box<dyn VideoDecoder>> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Pixel conversion. Every per-frame conversion is split into horizontal bands processed on
-// scoped threads: a 2560x1440 frame is ~3.7 M pixels and the single-threaded loops alone cost
+// Pixel conversion. Every per-frame conversion is split into horizontal bands processed in
+// parallel: a 2560x1440 frame is ~3.7 M pixels and the single-threaded loops alone cost
 // ~10-20 ms per frame on each side, which by itself made 2K@60 unreachable.
+//
+// The bands run on a long-lived pool, never on threads spawned per frame (pitfall #24): that was
+// ~400 thread creations per second, and inside the GUI process on the user's NVIDIA machine each
+// one leaked ~70 KB (a DLL loaded only by GUI processes keeps per-thread data), ~29 MB/s in total,
+// until the viewer ran out of memory after about an hour.
 // ---------------------------------------------------------------------------------------------
 
-/// Worker count for a conversion over `pixels` pixels (1 for small frames: spawning isn't free).
+/// Upper bound on parallel bands per conversion (and on the pool size).
+const MAX_CONVERT_WORKERS: usize = 8;
+
+/// Worker count for a conversion over `pixels` pixels (1 for small frames: not worth splitting).
 fn worker_threads(pixels: usize) -> usize {
     static CPUS: OnceLock<usize> = OnceLock::new();
     if pixels < 640 * 360 {
@@ -277,24 +285,39 @@ fn worker_threads(pixels: usize) -> usize {
             .map(|n| n.get())
             .unwrap_or(4)
     });
-    cpus.clamp(1, 8)
+    cpus.clamp(1, MAX_CONVERT_WORKERS)
 }
 
-/// Runs `jobs` concurrently: all but the last on scoped threads, the last on the calling thread.
-fn run_jobs<F: FnOnce() + Send>(mut jobs: Vec<F>) {
-    let Some(last) = jobs.pop() else {
-        return;
-    };
-    if jobs.is_empty() {
-        last();
+/// The conversion pool: created once, its threads live as long as the process. `None` if it
+/// could not be built, in which case conversions run on the calling thread.
+fn convert_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = worker_threads(usize::MAX);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("flashdesk-convert-{i}"))
+            .build()
+            .map_err(|e| tracing::warn!("pixel conversion pool unavailable ({e}); converting on one thread"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Runs `jobs` concurrently on the conversion pool and returns when all have finished.
+fn run_jobs<F: FnOnce() + Send>(jobs: Vec<F>) {
+    if jobs.len() <= 1 {
+        jobs.into_iter().for_each(|job| job());
         return;
     }
-    std::thread::scope(|s| {
-        for job in jobs {
-            s.spawn(job);
-        }
-        last();
-    });
+    match convert_pool() {
+        Some(pool) => pool.scope(|s| {
+            for job in jobs {
+                s.spawn(move |_| job());
+            }
+        }),
+        None => jobs.into_iter().for_each(|job| job()),
+    }
 }
 
 /// Converts BGRA8 (tight stride = `width * 4`) into tightly packed NV12 using BT.709 studio swing.
@@ -846,6 +869,45 @@ mod tests {
             }
             assert_eq!(got, want, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn conversion_jobs_reuse_pool_threads_instead_of_spawning_per_call() {
+        // Pitfall #24: a thread per band per frame leaked ~70 KB per thread inside GUI processes
+        // on an NVIDIA machine. Thread ids are never reused, so spawning per call shows up here as
+        // ~200 x 8 distinct ids; the pool keeps them to its own few threads.
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        let seen = Mutex::new(HashSet::new());
+        for _ in 0..200 {
+            let seen = &seen;
+            let jobs: Vec<_> = (0..MAX_CONVERT_WORKERS)
+                .map(|_| move || {
+                    seen.lock().unwrap().insert(std::thread::current().id());
+                })
+                .collect();
+            run_jobs(jobs);
+        }
+        let distinct = seen.lock().unwrap().len();
+        assert!(
+            distinct <= MAX_CONVERT_WORKERS + 1,
+            "conversion ran on {distinct} different threads over 200 calls: threads are being spawned per call"
+        );
+    }
+
+    #[test]
+    fn conversion_jobs_all_run_and_finish_before_returning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let done = AtomicUsize::new(0);
+        let done_ref = &done;
+        let jobs: Vec<_> = (0..MAX_CONVERT_WORKERS)
+            .map(|_| move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                done_ref.fetch_add(1, Ordering::SeqCst);
+            })
+            .collect();
+        run_jobs(jobs);
+        assert_eq!(done.load(Ordering::SeqCst), MAX_CONVERT_WORKERS);
     }
 
     #[test]

@@ -482,7 +482,10 @@ async fn run_viewer_loop<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .name("flashdesk-viewer-decode".into())
         .spawn(move || {
             let mut decoder = match create_decoder(chosen_codec) {
-                Ok(d) => d,
+                Ok(d) => {
+                    tracing::info!("viewer decoder: {} ({:?})", d.backend_name(), chosen_codec);
+                    d
+                }
                 Err(e) => {
                     *dec_handle.disconnected_reason.lock().unwrap() =
                         Some(format!("解码器启动失败: {e}"));
