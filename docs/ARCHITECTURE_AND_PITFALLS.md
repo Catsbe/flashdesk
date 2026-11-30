@@ -266,7 +266,7 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
   - `stderr_log_tests`：子进程模拟无 stderr 的 GUI 进程，走真实的内存分配失败路径，日志里必须出现原话；已有 stderr 时不动；日志被占用时轮转失败也不能删掉 `.old` 备份（旧写法先删后改名会丢备份）。
   - `win32_raw::tests::process_memory_*`，Debug / Release 都通过。
   - 虚拟机端到端：修复版主控端远控 3 分钟，内存、线程数平稳；`--link-bench` PASS，帧率与修复前一致。
-  - **待确认**：用户主控端用修复版真实远控 10 分钟，内存是否平稳。
+  - 用户主控端真机（2026-11-30）：修复版连真实被控端（被控端播放视频）远控 10 分钟，私有内存稳定在 252～266 MB，约 57 fps；旧版同条件下每分钟涨约 1.7 GB。修复从 v0.1.8 起生效。
 - **附带**：stderr 指向日志后，应用内更新经 launcher 重启时，新进程会继承这个句柄（launcher 带参数时会一直持有它），所以那一次运行的日志不会轮转、可能超过 8 MiB。轮转逻辑已改成不先删 `.old`，改名失败时什么都不丢，下次启动再轮转。
 - **红线**：每帧或高频路径上**禁止新建线程**（包括 `std::thread::scope`、`thread::spawn`），并行工作一律放进常驻线程池（转换用 `convert_pool()`）。排查内存问题先看日志里的 `viewer memory` 行。
 
