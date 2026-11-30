@@ -267,8 +267,9 @@ pub fn create_decoder(codec: VideoCodec) -> Result<Box<dyn VideoDecoder>> {
 //
 // The bands run on a long-lived pool, never on threads spawned per frame (pitfall #24): that was
 // ~400 thread creations per second, and inside the GUI process on the user's NVIDIA machine each
-// one leaked ~70 KB (a DLL loaded only by GUI processes keeps per-thread data), ~29 MB/s in total,
-// until the viewer ran out of memory after about an hour.
+// one leaked ~70 KB (measured), ~29 MB/s in total, until the viewer ran out of memory after about
+// an hour. Which module keeps the per-thread data is not proven: presumably a DLL that only GUI
+// processes load (the OpenGL driver, an IME); a headless process on the same machine did not leak.
 // ---------------------------------------------------------------------------------------------
 
 /// Upper bound on parallel bands per conversion (and on the pool size).
@@ -892,6 +893,34 @@ mod tests {
         assert!(
             distinct <= MAX_CONVERT_WORKERS + 1,
             "conversion ran on {distinct} different threads over 200 calls: threads are being spawned per call"
+        );
+    }
+
+    #[test]
+    fn conversion_pool_exists_and_runs_jobs_in_parallel() {
+        // The thread-reuse test also passes if everything silently ran on one thread (pool build
+        // failure fallback), so check the pool and real concurrency separately.
+        let pool = convert_pool().expect("conversion pool could not be built");
+        let workers = pool.current_num_threads();
+        assert_eq!(workers, worker_threads(usize::MAX));
+        if workers < 2 {
+            return; // single-CPU machine: nothing to run in parallel
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (active, peak) = (&active, &peak);
+        let jobs: Vec<_> = (0..workers)
+            .map(|_| move || {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                active.fetch_sub(1, Ordering::SeqCst);
+            })
+            .collect();
+        run_jobs(jobs);
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "conversion jobs never overlapped: the pool is running them one at a time"
         );
     }
 

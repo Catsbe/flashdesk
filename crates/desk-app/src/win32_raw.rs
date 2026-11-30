@@ -205,8 +205,9 @@ mod tests {
         // Commit 64 MiB and touch it: private bytes must grow by about that much.
         let block = vec![1u8; 64 * 1024 * 1024];
         let (private_after, _) = process_memory().expect("K32GetProcessMemoryInfo failed");
+        // Generous margin: tests running in parallel may free large buffers in between.
         assert!(
-            private_after >= private_before + 48 * 1024 * 1024,
+            private_after >= private_before + 32 * 1024 * 1024,
             "private bytes did not follow a 64 MiB allocation: {private_before} -> {private_after}"
         );
         drop(std::hint::black_box(block));

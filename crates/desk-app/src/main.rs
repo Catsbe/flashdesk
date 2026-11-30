@@ -265,8 +265,11 @@ fn open_log_file(path: &std::path::Path) -> Option<std::fs::File> {
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     if let Ok(md) = std::fs::metadata(path) {
         if md.len() > 8 * 1024 * 1024 {
+            // `rename` replaces an existing `.old` on Windows. Deleting it first would lose the
+            // backup whenever the rename then fails because another process still has the log
+            // open (e.g. the stderr handle a self-restart inherits, see `route_stderr_to_log`);
+            // in that case the log just keeps growing until the next start.
             let old = std::path::PathBuf::from(format!("{}.old", path.display()));
-            let _ = std::fs::remove_file(&old);
             let _ = std::fs::rename(path, &old);
         }
     }
@@ -930,6 +933,39 @@ mod stderr_log_tests {
             text.contains("memory allocation of 8294400 bytes failed"),
             "the out-of-memory message did not reach the log: {text:?}"
         );
+    }
+
+    #[test]
+    fn log_rotation_keeps_the_backup_while_the_log_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("fd-log-rotate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("flashdesk.log");
+        let old = dir.join("flashdesk.log.old");
+        std::fs::write(&old, b"previous backup").unwrap();
+        std::fs::write(&log, vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
+
+        // Held open without FILE_SHARE_DELETE, like a stderr handle a restarted process inherits:
+        // the rename fails, and the old backup must survive.
+        let holder = std::fs::OpenOptions::new()
+            .append(true)
+            .share_mode(0x1 | 0x2)
+            .open(&log)
+            .unwrap();
+        drop(open_log_file(&log).expect("the log must still open"));
+        drop(holder);
+        let backup_kept = std::fs::read(&old).unwrap() == b"previous backup";
+        let not_rotated = std::fs::metadata(&log).unwrap().len() > 8 * 1024 * 1024;
+
+        // Nobody holds it any more: the next start rotates and replaces the backup.
+        drop(open_log_file(&log).expect("the log must open"));
+        let rotated = std::fs::metadata(&old).unwrap().len() > 8 * 1024 * 1024
+            && std::fs::metadata(&log).unwrap().len() == 0;
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(backup_kept, "the .old backup was deleted although the rename could not happen");
+        assert!(not_rotated, "the log was rotated although another handle held it open");
+        assert!(rotated, "the log was not rotated once nobody held it");
     }
 
     #[test]

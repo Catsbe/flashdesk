@@ -260,7 +260,14 @@ Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-
   - [codec/mod.rs](../crates/desk-app/src/codec/mod.rs) 的 `run_jobs` 改在常驻的 rayon 线程池 `convert_pool()` 上执行（最多 8 个线程，名为 `flashdesk-convert-N`；建池失败就在调用线程上顺序执行）。主控端解码后的转换、被控端编码前的转换和缩放都走这里。
   - 进程没有 stderr 时，把 stderr 指向日志文件（`main.rs` 的 `route_stderr_to_log`），内存分配失败和 panic 的原话会进 `flashdesk.log` / `flashdesk-agent.log` / `flashdesk-service.log`。
   - 远控时每分钟在日志里记一次进程内存和帧数（`viewer memory (...)`），会话开始时记下所用解码器（`viewer decoder: ...`）。
-- **验证**：`codec::tests::conversion_jobs_reuse_pool_threads_instead_of_spawning_per_call`（200 次 × 8 个任务，实际用到的线程不得超过 9 个），`stderr_log_tests`（子进程模拟无 stderr 的 GUI 进程并触发真实的内存分配失败路径，日志里必须出现原话），`win32_raw::tests::process_memory_*`，Debug / Release 都通过。**待做**：用旧的 `run_jobs` 跑一次线程复用单测、确认它会失败；在用户主控端用 rayon 版正常远控 20～30 分钟，看日志里的内存是否平稳。
+- **验证**：
+  - `codec::tests::conversion_jobs_reuse_pool_threads_instead_of_spawning_per_call`：200 次 × 8 个任务，实际用到的线程不得超过 9 个。临时换回旧 `run_jobs` 时失败（用到 1401 个线程 = 200 × 7 + 1），新版通过。
+  - `codec::tests::conversion_pool_exists_and_runs_jobs_in_parallel`：线程池建得起来、任务确实并发执行（防止悄悄退化成单线程而上一条仍然通过）。
+  - `stderr_log_tests`：子进程模拟无 stderr 的 GUI 进程，走真实的内存分配失败路径，日志里必须出现原话；已有 stderr 时不动；日志被占用时轮转失败也不能删掉 `.old` 备份（旧写法先删后改名会丢备份）。
+  - `win32_raw::tests::process_memory_*`，Debug / Release 都通过。
+  - 虚拟机端到端：修复版主控端远控 3 分钟，内存、线程数平稳；`--link-bench` PASS，帧率与修复前一致。
+  - **待确认**：用户主控端用修复版真实远控 10 分钟，内存是否平稳。
+- **附带**：stderr 指向日志后，应用内更新经 launcher 重启时，新进程会继承这个句柄（launcher 带参数时会一直持有它），所以那一次运行的日志不会轮转、可能超过 8 MiB。轮转逻辑已改成不先删 `.old`，改名失败时什么都不丢，下次启动再轮转。
 - **红线**：每帧或高频路径上**禁止新建线程**（包括 `std::thread::scope`、`thread::spawn`），并行工作一律放进常驻线程池（转换用 `convert_pool()`）。排查内存问题先看日志里的 `viewer memory` 行。
 
 ---
