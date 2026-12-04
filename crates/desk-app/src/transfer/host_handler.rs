@@ -1,10 +1,10 @@
 use crate::transfer::{
     compute_bytes_sha256, compute_file_sha256, default_receive_dir, list_local_dir,
-    part_and_meta_paths, ResumeMeta,
+    part_and_meta_paths, scan_local_dir_tree, ResumeMeta,
 };
 use anyhow::Result;
 use protocol::noise::{NoiseStream, NoiseWriter};
-use protocol::transfer::{FileMsg, FILE_CHUNK_SIZE};
+use protocol::transfer::{FileMsg, RemoteTreeFile, FILE_CHUNK_SIZE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,23 @@ struct ActiveUpload {
 
 pub async fn run_host_file_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: NoiseStream<S>,
+) -> Result<()> {
+    run_host_file_session_with_legacy_flags(stream, false, false).await
+}
+
+#[cfg(test)]
+pub async fn run_host_file_session_legacy<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: NoiseStream<S>,
+    ignore_create_dir: bool,
+    ignore_scan_tree: bool,
+) -> Result<()> {
+    run_host_file_session_with_legacy_flags(stream, ignore_create_dir, ignore_scan_tree).await
+}
+
+async fn run_host_file_session_with_legacy_flags<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: NoiseStream<S>,
+    ignore_create_dir: bool,
+    ignore_scan_tree: bool,
 ) -> Result<()> {
     let (mut reader, writer, peer_cert) = stream.into_split();
     tracing::info!("host file channel started for '{}'", peer_cert.device_name);
@@ -158,6 +175,93 @@ pub async fn run_host_file_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                 uploads.remove(&transfer_id);
                 if let Some(flag) = active_cancels.lock().await.remove(&transfer_id) {
                     flag.store(true, Ordering::Relaxed);
+                }
+            }
+            FileMsg::CreateDirReq { path } => {
+                if ignore_create_dir {
+                    continue;
+                }
+                let trimmed = path.trim().to_string();
+                let resp = if trimmed.is_empty() {
+                    FileMsg::CreateDirResp {
+                        path,
+                        ok: false,
+                        error: Some("目录路径不能为空".into()),
+                    }
+                } else {
+                    let p_clone = trimmed.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        std::fs::create_dir_all(Path::new(&p_clone))
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => FileMsg::CreateDirResp {
+                            path: trimmed,
+                            ok: true,
+                            error: None,
+                        },
+                        Ok(Err(e)) => FileMsg::CreateDirResp {
+                            path: trimmed,
+                            ok: false,
+                            error: Some(format!("创建目录失败: {e}")),
+                        },
+                        Err(e) => FileMsg::CreateDirResp {
+                            path: trimmed,
+                            ok: false,
+                            error: Some(format!("创建目录任务异常: {e}")),
+                        },
+                    }
+                };
+                if send_file_msg(&writer, &resp).await.is_err() {
+                    break;
+                }
+            }
+            FileMsg::ScanDirTreeReq { path } => {
+                if ignore_scan_tree {
+                    continue;
+                }
+                let p_clone = path.clone();
+                let resp = match tokio::task::spawn_blocking(move || {
+                    scan_local_dir_tree(Path::new(p_clone.trim()))
+                })
+                .await
+                {
+                    Ok(Ok(tree)) => FileMsg::ScanDirTreeResp {
+                        path,
+                        files: tree
+                            .files
+                            .into_iter()
+                            .map(|f| RemoteTreeFile {
+                                path: f.abs_path.to_string_lossy().into_owned(),
+                                rel_dir: f.rel_dir,
+                                file_name: f.file_name,
+                                size: f.size,
+                            })
+                            .collect(),
+                        empty_dirs: tree.empty_dirs,
+                        total_bytes: tree.total_bytes,
+                        skipped_symlinks: tree.skipped_symlinks,
+                        error: None,
+                    },
+                    Ok(Err(e)) => FileMsg::ScanDirTreeResp {
+                        path,
+                        files: Vec::new(),
+                        empty_dirs: Vec::new(),
+                        total_bytes: 0,
+                        skipped_symlinks: 0,
+                        error: Some(e.to_string()),
+                    },
+                    Err(e) => FileMsg::ScanDirTreeResp {
+                        path,
+                        files: Vec::new(),
+                        empty_dirs: Vec::new(),
+                        total_bytes: 0,
+                        skipped_symlinks: 0,
+                        error: Some(format!("扫描目录树任务异常: {e}")),
+                    },
+                };
+                if send_file_msg(&writer, &resp).await.is_err() {
+                    break;
                 }
             }
             _ => {}

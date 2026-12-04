@@ -599,7 +599,12 @@ impl eframe::App for FlashDeskApp {
             }
         }
         if self.tray.quit_requested() || self.tray.system_shutdown() {
-            if let Some((session, _)) = self.active_session.take() {
+            if let Some((session, mut view_state)) = self.active_session.take() {
+                view_state.close_aux_windows();
+                ctx.send_viewport_cmd_to(
+                    crate::ui::remote_view::file_transfer_viewport_id(),
+                    egui::ViewportCommand::Close,
+                );
                 session.send(ViewerCommand::Disconnect);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -612,6 +617,11 @@ impl eframe::App for FlashDeskApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if let Some((_, view_state)) = &mut self.active_session {
                 view_state.exit_fullscreen(ctx);
+                view_state.close_aux_windows();
+                ctx.send_viewport_cmd_to(
+                    crate::ui::remote_view::file_transfer_viewport_id(),
+                    egui::ViewportCommand::Close,
+                );
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return;

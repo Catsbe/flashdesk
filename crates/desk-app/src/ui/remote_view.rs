@@ -5,14 +5,18 @@ use crate::ui::theme::{self, c, Kind};
 use crate::vdd::{MTT_VDD_DOWNLOAD_URL, PARSEC_VDD_DOWNLOAD_URL};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, Event, Frame,
-    Key, Layout, Margin, Modifiers, PointerButton, Rect, RichText, Sense, Shadow, Stroke,
-    TextureHandle, TextureId, TextureOptions, Vec2, ViewportCommand,
+    Key, Layout, Margin, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Shadow, Stroke,
+    TextureHandle, TextureId, TextureOptions, Vec2, ViewportBuilder, ViewportClass,
+    ViewportCommand, ViewportId,
 };
 use protocol::auth::RelayNodeConfig;
 use protocol::session::{InputEvent, MonitorInfo, MouseBtn, VddRequest};
 use protocol::transfer::FileEntry;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -36,12 +40,61 @@ pub enum RemoteViewAction {
     SwitchControlRelay(RelayNodeConfig),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PaneSide {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DragEntryItem {
+    name: String,
+    path: String,
+    is_dir: bool,
+}
+
+#[derive(Clone, Debug)]
+struct InternalFileDrag {
+    source: PaneSide,
+    items: Vec<DragEntryItem>,
+}
+
+const FILE_TRANSFER_VIEWPORT_ID_STR: &str = "flashdesk_file_transfer_viewport";
+
+pub fn file_transfer_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of(FILE_TRANSFER_VIEWPORT_ID_STR)
+}
+
+fn is_file_viewport_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.raw
+            .viewports
+            .get(&file_transfer_viewport_id())
+            .and_then(|v| v.focused)
+            == Some(true)
+    })
+}
+
+fn any_child_viewport_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.raw
+            .viewports
+            .iter()
+            .any(|(id, info)| *id != ViewportId::ROOT && info.focused == Some(true))
+    })
+}
+
 pub struct RemoteViewState {
     texture: Option<TextureHandle>,
     tex_dims: (u32, u32),
     scale_mode: ScaleMode,
     fullscreen: bool,
     toolbar_collapsed: bool,
+    toolbar_pos: Option<Pos2>,
+    toolbar_last_size: Vec2,
+    toolbar_dragging: bool,
+    toolbar_bg_drag_armed: bool,
+    last_toolbar_rect: Rect,
     show_stats: bool,
     bitrate_mbps: f32,
     target_fps: u32,
@@ -49,20 +102,28 @@ pub struct RemoteViewState {
     res_cap_h: u32,
     last_norm_pos: Option<(f32, f32)>,
     keys: KeyForwarder,
+    remote_buttons_down: u8,
     special_key_hook: Option<SpecialKeyHookGuard>,
 
     // M2 + M3 interactive overlays
     clipboard_enabled: bool,
     show_file_panel: bool,
     file_panel_initialized: bool,
+    last_local_refresh_seq: u64,
     show_vdd_window: bool,
     local_dir: String,
     local_dir_input: String,
     local_entries: Vec<FileEntry>,
     local_roots: Vec<FileEntry>,
+    local_selected: HashSet<String>,
+    local_anchor_idx: Option<usize>,
     local_error: Option<String>,
     remote_dir_input: String,
     last_synced_remote_dir: String,
+    remote_selected: HashSet<String>,
+    remote_anchor_idx: Option<usize>,
+    file_drag: Option<InternalFileDrag>,
+    creating_dir: Option<(PaneSide, String)>,
     selected_file_relay_id: Option<String>,
     drop_notice: Option<String>,
     memory_log: MemoryLog,
@@ -126,24 +187,37 @@ impl RemoteViewState {
             scale_mode: ScaleMode::Fit,
             fullscreen: false,
             toolbar_collapsed: false,
+            toolbar_pos: None,
+            toolbar_last_size: vec2(520.0, 40.0),
+            toolbar_dragging: false,
+            toolbar_bg_drag_armed: false,
+            last_toolbar_rect: Rect::NOTHING,
             show_stats: false,
             bitrate_mbps: (initial_bitrate_kbps as f32 / 1000.0).clamp(1.0, 50.0),
             target_fps: initial_fps,
             res_cap_h: initial_res_cap_h,
             last_norm_pos: None,
             keys: KeyForwarder::default(),
+            remote_buttons_down: 0,
             special_key_hook: None,
             clipboard_enabled: true,
             show_file_panel: false,
             file_panel_initialized: false,
+            last_local_refresh_seq: 0,
             show_vdd_window: false,
             local_dir: String::new(),
             local_dir_input: String::new(),
             local_entries: Vec::new(),
             local_roots: Vec::new(),
+            local_selected: HashSet::new(),
+            local_anchor_idx: None,
             local_error: None,
             remote_dir_input: String::new(),
             last_synced_remote_dir: String::new(),
+            remote_selected: HashSet::new(),
+            remote_anchor_idx: None,
+            file_drag: None,
+            creating_dir: None,
             selected_file_relay_id: initial_file_relay_id,
             drop_notice: None,
             memory_log: MemoryLog::new(),
@@ -156,10 +230,21 @@ impl RemoteViewState {
     }
 
     fn navigate_local_dir(&mut self, target: String) {
+        let prev_dir = self.local_dir.clone();
         match list_local_dir(&target) {
             Ok(list) => {
                 if target.trim().is_empty() {
                     self.local_roots = list.clone();
+                }
+                if !paths_equal_ci(&prev_dir, &target) || prev_dir.trim() != target.trim() {
+                    self.local_selected.clear();
+                    self.local_anchor_idx = None;
+                    if matches!(self.creating_dir, Some((PaneSide::Local, _))) {
+                        self.creating_dir = None;
+                    }
+                } else {
+                    let valid: HashSet<&str> = list.iter().map(|e| e.path.as_str()).collect();
+                    self.local_selected.retain(|p| valid.contains(p.as_str()));
                 }
                 self.local_dir = target.clone();
                 self.local_dir_input = target;
@@ -173,15 +258,31 @@ impl RemoteViewState {
         }
     }
 
-    fn toggle_file_panel(&mut self, session: &ViewerSessionHandle) {
-        self.show_file_panel = !self.show_file_panel;
-        if self.show_file_panel && !self.file_panel_initialized {
-            self.refresh_local_dir();
-            session
-                .file_client
-                .send(FileCommand::ListRemoteDir(String::new()));
-            self.file_panel_initialized = true;
+    fn toggle_file_panel(&mut self, ctx: &egui::Context, session: &ViewerSessionHandle) {
+        if !self.show_file_panel {
+            self.show_file_panel = true;
+            if !self.file_panel_initialized {
+                self.refresh_local_dir();
+                session
+                    .file_client
+                    .send(FileCommand::ListRemoteDir(String::new()));
+                self.file_panel_initialized = true;
+            }
+        } else if !ctx.embed_viewports() && !is_file_viewport_focused(ctx) {
+            let vp_id = file_transfer_viewport_id();
+            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Focus);
+        } else {
+            self.show_file_panel = false;
+            self.file_drag = None;
         }
+    }
+
+    pub fn close_aux_windows(&mut self) {
+        self.show_file_panel = false;
+        self.show_vdd_window = false;
+        self.file_drag = None;
+        self.creating_dir = None;
     }
 
     pub fn exit_fullscreen(&mut self, ctx: &egui::Context) {
@@ -239,6 +340,95 @@ pub fn render_remote_view(
     let monitors = session.remote_monitors.lock().unwrap().clone();
     let mut active_mon = *session.active_monitor.lock().unwrap();
 
+    // Render toolbar BEFORE CentralPanel so toolbar_dragging & last_toolbar_rect are current
+    // in the same frame when present_video/forward_inputs runs (still draws topmost via Foreground order).
+    let dot_color = if disconnect_reason.is_some() {
+        c::DANGER
+    } else if state.texture.is_none() {
+        c::WARN
+    } else {
+        c::OK
+    };
+    let screen = ctx.screen_rect();
+    let multi_relay = matches!(
+        session.reconnect_target,
+        ReconnectTarget::Relay { .. }
+    ) && session.available_relays.len() > 1;
+    let tb_res = render_toolbar_area(
+        ctx,
+        state,
+        &session.peer_name,
+        &session.via_label,
+        dot_color,
+        |ui, state, button_rects| {
+            if monitors.len() > 1 {
+                let label = monitor_label(&monitors, active_mon);
+                let pop_btn = toolbar_popup(ui, &label, "tb_monitor", 250.0, |ui| {
+                    for m in &monitors {
+                        let txt = format!(
+                            "显示器 {} · {}×{} · {} dpi",
+                            m.index + 1,
+                            m.width,
+                            m.height,
+                            m.dpi
+                        );
+                        if ui.selectable_label(active_mon == m.index, txt).clicked()
+                            && active_mon != m.index
+                        {
+                            active_mon = m.index;
+                            session.send(ViewerCommand::SetMonitor(m.index));
+                            ui.memory_mut(|mem| mem.close_popup());
+                        }
+                    }
+                    if ui
+                        .selectable_label(active_mon == u32::MAX, "全部显示器（全景）")
+                        .clicked()
+                        && active_mon != u32::MAX
+                    {
+                        active_mon = u32::MAX;
+                        session.send(ViewerCommand::SetMonitor(u32::MAX));
+                        ui.memory_mut(|mem| mem.close_popup());
+                    }
+                });
+                button_rects.push(pop_btn.rect);
+            }
+            let quality_w = if multi_relay { 470.0 } else { 370.0 };
+            let q_btn = toolbar_popup(ui, "画质", "tb_quality", quality_w, |ui| {
+                quality_menu(ui, state, session, multi_relay, &mut action);
+            });
+            button_rects.push(q_btn.rect);
+            let t_btn = toolbar_popup(ui, "工具", "tb_tools", 250.0, |ui| {
+                tools_menu(ui, state, session);
+            });
+            button_rects.push(t_btn.rect);
+            let file_btn = theme::pill(ui, "文件传输", state.show_file_panel, false);
+            button_rects.push(file_btn.rect);
+            if file_btn.clicked() {
+                state.toggle_file_panel(ctx, session);
+            }
+            let stats_btn = theme::pill(ui, "详情", state.show_stats, true)
+                .on_hover_text("显示或隐藏帧率、延迟、码率与编解码详情");
+            button_rects.push(stats_btn.rect);
+            if stats_btn.clicked() {
+                state.show_stats = !state.show_stats;
+            }
+            toolbar_sep(ui);
+            let fs_label = if state.fullscreen { "退出全屏" } else { "全屏" };
+            let fs_btn = theme::pill(ui, fs_label, false, false).on_hover_text("F11");
+            button_rects.push(fs_btn.rect);
+            if fs_btn.clicked() {
+                state.fullscreen = !state.fullscreen;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(state.fullscreen));
+            }
+            ui.add_space(2.0);
+        },
+    );
+    let toolbar_rect = tb_res.toolbar_rect;
+    if tb_res.disconnect_clicked {
+        session.send(ViewerCommand::Disconnect);
+        go_back = true;
+    }
+
     // Central video panel
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(Color32::BLACK))
@@ -279,8 +469,17 @@ pub fn render_remote_view(
             } else {
                 // 1:1 on a screen smaller than the remote desktop: pan with the scroll bars.
                 // The mouse wheel keeps going to the remote PC, so it must not also scroll here.
-                let overlays_open = state.show_file_panel || state.show_vdd_window;
-                if alive && !overlays_open && ui.rect_contains_pointer(avail) {
+                let overlays_open =
+                    state.show_vdd_window || (state.show_file_panel && ctx.embed_viewports());
+                let pointer_in_toolbar = ctx
+                    .input(|i| i.pointer.latest_pos())
+                    .is_some_and(|p| state.last_toolbar_rect.contains(p));
+                if alive
+                    && !overlays_open
+                    && !state.toolbar_dragging
+                    && !pointer_in_toolbar
+                    && ui.rect_contains_pointer(avail)
+                {
                     ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
                 }
                 // Always-visible bars (the app's default floating bars only show on hover), so
@@ -317,7 +516,7 @@ pub fn render_remote_view(
             }
         });
 
-    // Drag-and-drop file upload detection
+    // Drag-and-drop file/folder upload detection on main remote view
     let (hovered_count, dropped_files) = ctx.input(|i| {
         (
             i.raw.hovered_files.len(),
@@ -341,7 +540,7 @@ pub fn render_remote_view(
                         ui.set_width((ctx.screen_rect().width() - 120.0).clamp(200.0, 440.0));
                         ui.vertical_centered(|ui| {
                             ui.label(theme::title(format!(
-                                "松开鼠标，发送 {hovered_count} 个文件到远程电脑"
+                                "松开鼠标，发送 {hovered_count} 个文件/文件夹到远程电脑"
                             )));
                             ui.label(theme::muted(format!(
                                 "通道：{via} · SHA-256 校验 · 断点续传"
@@ -352,19 +551,22 @@ pub fn render_remote_view(
     }
     if !dropped_files.is_empty() {
         let remote_dir = session.file_client.remote_dir.lock().unwrap().clone();
-        let mut count = 0usize;
-        for df in dropped_files {
-            if let Some(path) = df.path {
-                if path.is_file() {
-                    session.file_client.send(FileCommand::UploadFile {
-                        local_path: path,
-                        remote_dir: remote_dir.clone(),
-                    });
-                    count += 1;
+        let items: Vec<(PathBuf, bool)> = dropped_files
+            .into_iter()
+            .filter_map(|df| {
+                let p = df.path?;
+                if p.is_dir() {
+                    Some((p, true))
+                } else if p.is_file() {
+                    Some((p, false))
+                } else {
+                    None
                 }
-            }
-        }
-        if count > 0 {
+            })
+            .collect();
+        let (f_cnt, d_cnt) = enqueue_uploads(&session.file_client, &items, &remote_dir);
+        if f_cnt + d_cnt > 0 {
+            let was_open = state.show_file_panel;
             state.show_file_panel = true;
             if !state.file_panel_initialized {
                 state.refresh_local_dir();
@@ -373,136 +575,38 @@ pub fn render_remote_view(
                     .send(FileCommand::ListRemoteDir(remote_dir));
                 state.file_panel_initialized = true;
             }
-            state.drop_notice = Some(format!("已加入 {count} 个上传任务"));
+            if was_open && !ctx.embed_viewports() {
+                let vp_id = file_transfer_viewport_id();
+                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Focus);
+            }
+            state.drop_notice = format_enqueue_summary("上传", f_cnt, d_cnt);
         }
     }
 
-    // Floating toolbar (top centre). Rarely used settings live in two popovers so the bar stays
-    // narrow enough for small windows.
-    egui::Area::new(egui::Id::new("remote_toolbar"))
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 10.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(21, 25, 33, 244))
-                .stroke(Stroke::new(1.0_f32, c::BORDER_STRONG))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(8, 6))
-                .shadow(overlay_shadow())
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let collapsed = state.toolbar_collapsed;
-                        if theme::chevron_button(ui, !collapsed)
-                            .on_hover_text(if collapsed { "展开工具栏" } else { "收起工具栏" })
-                            .clicked()
-                        {
-                            state.toolbar_collapsed = !collapsed;
-                        }
-                        ui.add_space(4.0);
-                        let dot = if disconnect_reason.is_some() {
-                            c::DANGER
-                        } else if state.texture.is_none() {
-                            c::WARN
-                        } else {
-                            c::OK
-                        };
-                        theme::status_dot(ui, dot);
-                        ui.add_space(2.0);
-                        // Long device names are truncated so the bar fits small windows.
-                        theme::label_max_width(
-                            ui,
-                            theme::bold(&session.peer_name).size(14.0),
-                            130.0,
-                        )
-                        .on_hover_text(&session.via_label);
-                        ui.add_space(4.0);
-
-                        if !collapsed {
-                            toolbar_sep(ui);
-                            if monitors.len() > 1 {
-                                let label = monitor_label(&monitors, active_mon);
-                                toolbar_popup(ui, &label, "tb_monitor", 250.0, |ui| {
-                                    for m in &monitors {
-                                        let txt = format!(
-                                            "显示器 {} · {}×{} · {} dpi",
-                                            m.index + 1,
-                                            m.width,
-                                            m.height,
-                                            m.dpi
-                                        );
-                                        if ui.selectable_label(active_mon == m.index, txt).clicked()
-                                            && active_mon != m.index
-                                        {
-                                            active_mon = m.index;
-                                            session.send(ViewerCommand::SetMonitor(m.index));
-                                            ui.memory_mut(|mem| mem.close_popup());
-                                        }
-                                    }
-                                    if ui
-                                        .selectable_label(active_mon == u32::MAX, "全部显示器（全景）")
-                                        .clicked()
-                                        && active_mon != u32::MAX
-                                    {
-                                        active_mon = u32::MAX;
-                                        session.send(ViewerCommand::SetMonitor(u32::MAX));
-                                        ui.memory_mut(|mem| mem.close_popup());
-                                    }
-                                });
-                            }
-                            let multi_relay = matches!(
-                                session.reconnect_target,
-                                ReconnectTarget::Relay { .. }
-                            ) && session.available_relays.len() > 1;
-                            let quality_w = if multi_relay { 470.0 } else { 370.0 };
-                            toolbar_popup(ui, "画质", "tb_quality", quality_w, |ui| {
-                                quality_menu(ui, state, session, multi_relay, &mut action);
-                            });
-                            toolbar_popup(ui, "工具", "tb_tools", 250.0, |ui| {
-                                tools_menu(ui, state, session);
-                            });
-                            if theme::pill(ui, "文件传输", state.show_file_panel, false).clicked() {
-                                state.toggle_file_panel(session);
-                            }
-                            if theme::pill(ui, "详情", state.show_stats, true)
-                                .on_hover_text("显示或隐藏帧率、延迟、码率与编解码详情")
-                                .clicked()
-                            {
-                                state.show_stats = !state.show_stats;
-                            }
-                            toolbar_sep(ui);
-                            let fs_label = if state.fullscreen { "退出全屏" } else { "全屏" };
-                            if theme::pill(ui, fs_label, false, false)
-                                .on_hover_text("F11")
-                                .clicked()
-                            {
-                                state.fullscreen = !state.fullscreen;
-                                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(state.fullscreen));
-                            }
-                            ui.add_space(2.0);
-                        }
-
-                        if theme::small_button(ui, "断开", Kind::Danger).clicked() {
-                            session.send(ViewerCommand::Disconnect);
-                            go_back = true;
-                        }
-                    });
-                });
-        });
-
-    // Live stats (centered directly under the top toolbar when expanded; hidden by default).
+    // Live stats (positioned directly under—or above, near bottom—the movable toolbar).
     if state.show_stats && !state.toolbar_collapsed {
-        let screen = ctx.screen_rect();
         let compact = screen.width() < 560.0 || screen.height() < 420.0;
-        egui::Area::new(egui::Id::new("remote_hud"))
-            .anchor(Align2::CENTER_TOP, vec2(0.0, 56.0))
+        let hud_id = egui::Id::new("remote_hud");
+        let prev_hud_size = ctx
+            .memory(|m| m.area_rect(hud_id))
+            .map(|r| r.size())
+            .unwrap_or_else(|| vec2(if compact { 260.0 } else { 360.0 }, if compact { 44.0 } else { 78.0 }));
+        let hud_pos = hud_pos_for_toolbar(toolbar_rect, prev_hud_size, screen);
+        egui::Area::new(hud_id)
+            .fixed_pos(hud_pos)
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| hud_panel(ui, &hud, compact));
     } else if let Some(notice) = &hud.status_notice {
-        let y_offset = if state.toolbar_collapsed { 52.0 } else { 56.0 };
-        egui::Area::new(egui::Id::new("remote_hud_notice"))
-            .anchor(Align2::CENTER_TOP, vec2(0.0, y_offset))
+        let notice_id = egui::Id::new("remote_hud_notice");
+        let prev_notice_size = ctx
+            .memory(|m| m.area_rect(notice_id))
+            .map(|r| r.size())
+            .unwrap_or_else(|| vec2(260.0, 32.0));
+        let notice_pos = hud_pos_for_toolbar(toolbar_rect, prev_notice_size, screen);
+        egui::Area::new(notice_id)
+            .fixed_pos(notice_pos)
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
@@ -581,14 +685,20 @@ fn present_video(
 
     // Only forward keyboard/mouse when floating modal windows aren't blocking pointer
     if !alive {
+        release_remote_inputs(state, session);
         return;
     }
     if resp.clicked() || resp.drag_started() {
         resp.request_focus();
     }
-    let pointer_in_video = resp.hovered() || resp.dragged();
-    let overlays_open = state.show_file_panel || state.show_vdd_window;
-    if pointer_in_video && !overlays_open {
+    let pointer_in_toolbar = ctx
+        .input(|i| i.pointer.latest_pos())
+        .is_some_and(|p| state.last_toolbar_rect.contains(p));
+    let pointer_in_video =
+        (resp.hovered() || resp.dragged()) && !state.toolbar_dragging && !pointer_in_toolbar;
+    let overlays_open =
+        state.show_vdd_window || (state.show_file_panel && ctx.embed_viewports());
+    if pointer_in_video && !overlays_open && !state.toolbar_dragging {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
                 resp.id,
@@ -601,15 +711,9 @@ fn present_video(
             );
         });
     }
-    if overlays_open {
-        // Forwarding pauses: release the clipboard-shortcut keys, special keys, and modifiers the
-        // host still holds, or they would stay stuck there and a stale record would swallow the
-        // next shortcut press.
-        let mut lifted = Vec::new();
-        state.keys.release_all(&mut lifted);
-        for ev in lifted {
-            session.send(ViewerCommand::Input(ev));
-        }
+    if overlays_open || state.toolbar_dragging {
+        // Forwarding pauses: release held keys, modifiers, and remote mouse buttons cleanly.
+        release_remote_inputs(state, session);
     } else {
         forward_inputs(
             ctx,
@@ -664,37 +768,276 @@ fn waiting_placeholder(
     });
 }
 
+struct ToolbarRenderResult {
+    toolbar_rect: Rect,
+    #[cfg(test)]
+    handle_rect: Rect,
+    #[cfg(test)]
+    chevron_rect: Rect,
+    disconnect_clicked: bool,
+}
+
+fn render_toolbar_area(
+    ctx: &egui::Context,
+    state: &mut RemoteViewState,
+    peer_name: &str,
+    via_label: &str,
+    dot_color: Color32,
+    add_expanded_items: impl FnOnce(&mut egui::Ui, &mut RemoteViewState, &mut Vec<Rect>),
+) -> ToolbarRenderResult {
+    let screen = ctx.screen_rect();
+    let est_size = state.toolbar_last_size;
+    let init_pos = pos2(screen.center().x - est_size.x * 0.5, screen.top() + 10.0);
+    let current_pos = clamp_toolbar_pos(
+        state.toolbar_pos.unwrap_or(init_pos),
+        est_size,
+        screen,
+        6.0,
+    );
+    let toolbar_rect;
+    #[cfg(test)]
+    let mut handle_rect = Rect::NOTHING;
+    #[cfg(test)]
+    let mut chevron_rect = Rect::NOTHING;
+    let mut disconnect_clicked = false;
+    let mut reset_toolbar_pos = false;
+    let mut drag_delta = Vec2::ZERO;
+    let mut is_dragging_now = false;
+
+    let area_resp = egui::Area::new(egui::Id::new("remote_toolbar"))
+        .fixed_pos(current_pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            // Register background drag BEFORE child buttons so buttons stay topmost for click hits.
+            let prev_bar_rect = Rect::from_min_size(current_pos, est_size);
+            let bg_resp = ui.interact(
+                prev_bar_rect,
+                ui.id().with("toolbar_bg_drag"),
+                Sense::drag(),
+            );
+
+            let frame_resp = Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(21, 25, 33, 244))
+                .stroke(Stroke::new(1.0_f32, c::BORDER_STRONG))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(8, 6))
+                .shadow(overlay_shadow())
+                .show(ui, |ui| {
+                    let mut button_rects: Vec<Rect> = Vec::new();
+                    let inner_resp = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let handle_resp = toolbar_drag_handle(ui);
+                        #[cfg(test)]
+                        {
+                            handle_rect = handle_resp.rect;
+                        }
+                        button_rects.push(handle_resp.rect);
+                        if handle_resp.double_clicked() {
+                            reset_toolbar_pos = true;
+                        }
+                        if handle_resp.dragged_by(PointerButton::Primary) {
+                            is_dragging_now = true;
+                            drag_delta += handle_resp.drag_delta();
+                        }
+
+                        let collapsed = state.toolbar_collapsed;
+                        let chev_resp = theme::chevron_button(ui, !collapsed)
+                            .on_hover_text(if collapsed { "展开工具栏" } else { "收起工具栏" });
+                        #[cfg(test)]
+                        {
+                            chevron_rect = chev_resp.rect;
+                        }
+                        button_rects.push(chev_resp.rect);
+                        if chev_resp.clicked() {
+                            state.toolbar_collapsed = !collapsed;
+                        }
+                        ui.add_space(4.0);
+                        theme::status_dot(ui, dot_color);
+                        ui.add_space(2.0);
+                        theme::label_max_width(ui, theme::bold(peer_name).size(14.0), 130.0)
+                            .on_hover_text(via_label);
+                        ui.add_space(4.0);
+
+                        if !collapsed {
+                            toolbar_sep(ui);
+                            add_expanded_items(ui, state, &mut button_rects);
+                        }
+
+                        let disc_btn = theme::small_button(ui, "断开", Kind::Danger);
+                        button_rects.push(disc_btn.rect);
+                        if disc_btn.clicked() {
+                            disconnect_clicked = true;
+                        }
+                    });
+                    (inner_resp, button_rects)
+                });
+
+            let button_rects = frame_resp.inner.1;
+            if bg_resp.drag_started_by(PointerButton::Primary) {
+                let press_origin = ctx.input(|i| i.pointer.press_origin());
+                let on_button = press_origin
+                    .is_some_and(|p| button_rects.iter().any(|r| r.contains(p)));
+                state.toolbar_bg_drag_armed = !on_button;
+            }
+            if state.toolbar_bg_drag_armed && bg_resp.dragged_by(PointerButton::Primary) {
+                is_dragging_now = true;
+                drag_delta += bg_resp.drag_delta();
+            }
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                state.toolbar_bg_drag_armed = false;
+            }
+            if is_dragging_now {
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            }
+        });
+
+    let actual_size = area_resp.response.rect.size();
+    state.toolbar_last_size = actual_size;
+    state.toolbar_dragging = is_dragging_now;
+    if reset_toolbar_pos {
+        state.toolbar_pos = None;
+        state.toolbar_dragging = false;
+        let centered = clamp_toolbar_pos(
+            pos2(screen.center().x - actual_size.x * 0.5, screen.top() + 10.0),
+            actual_size,
+            screen,
+            6.0,
+        );
+        toolbar_rect = Rect::from_min_size(centered, actual_size);
+        ctx.request_repaint();
+    } else if is_dragging_now {
+        let moved = clamp_toolbar_pos(current_pos + drag_delta, actual_size, screen, 6.0);
+        state.toolbar_pos = Some(moved);
+        toolbar_rect = Rect::from_min_size(moved, actual_size);
+    } else if state.toolbar_pos.is_some() {
+        let clamped = clamp_toolbar_pos(current_pos, actual_size, screen, 6.0);
+        state.toolbar_pos = Some(clamped);
+        toolbar_rect = Rect::from_min_size(clamped, actual_size);
+        if (clamped - current_pos).length_sq() > 0.5 {
+            ctx.request_repaint();
+        }
+    } else {
+        let centered = clamp_toolbar_pos(
+            pos2(screen.center().x - actual_size.x * 0.5, screen.top() + 10.0),
+            actual_size,
+            screen,
+            6.0,
+        );
+        toolbar_rect = Rect::from_min_size(centered, actual_size);
+        if (centered - current_pos).length_sq() > 0.5 {
+            ctx.request_repaint();
+        }
+    }
+    state.last_toolbar_rect = toolbar_rect;
+
+    ToolbarRenderResult {
+        toolbar_rect,
+        #[cfg(test)]
+        handle_rect,
+        #[cfg(test)]
+        chevron_rect,
+        disconnect_clicked,
+    }
+}
+
+fn clamp_toolbar_pos(pos: Pos2, bar_size: Vec2, screen: Rect, margin: f32) -> Pos2 {
+    let min_x = screen.left() + margin;
+    let max_x = (screen.right() - margin - bar_size.x).max(min_x);
+    let min_y = screen.top() + margin;
+    let max_y = (screen.bottom() - margin - bar_size.y).max(min_y);
+    pos2(pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y))
+}
+
+fn hud_pos_for_toolbar(toolbar_rect: Rect, hud_size: Vec2, screen: Rect) -> Pos2 {
+    let gap = 8.0;
+    let margin = 6.0;
+    let min_x = screen.left() + margin;
+    let max_x = (screen.right() - margin - hud_size.x).max(min_x);
+    let x = (toolbar_rect.center().x - hud_size.x * 0.5).clamp(min_x, max_x);
+
+    let below_y = toolbar_rect.bottom() + gap;
+    let max_y = (screen.bottom() - margin - hud_size.y).max(screen.top() + margin);
+    let y = if below_y + hud_size.y <= screen.bottom() - margin {
+        below_y
+    } else {
+        let above_y = toolbar_rect.top() - gap - hud_size.y;
+        if above_y >= screen.top() + margin {
+            above_y
+        } else {
+            below_y.clamp(screen.top() + margin, max_y)
+        }
+    };
+    pos2(x, y)
+}
+
+fn toolbar_drag_handle(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 24.0), Sense::click_and_drag());
+    if ui.is_rect_visible(rect) {
+        let dot_color = if resp.dragged() {
+            c::ACCENT_HOVER
+        } else if resp.hovered() {
+            c::TEXT
+        } else {
+            c::TEXT_3
+        };
+        let cx = rect.center().x;
+        let cy = rect.center().y;
+        for row in -1..=1 {
+            for col in [-2.5_f32, 2.5_f32] {
+                ui.painter()
+                    .circle_filled(pos2(cx + col, cy + row as f32 * 4.5), 1.35, dot_color);
+            }
+        }
+    }
+    let resp = resp.on_hover_text("按住拖动可移动工具栏位置 · 双击回到顶部居中");
+    if resp.dragged() {
+        resp.on_hover_cursor(CursorIcon::Grabbing)
+    } else {
+        resp.on_hover_cursor(CursorIcon::Grab)
+    }
+}
+
 fn toolbar_sep(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
     ui.painter()
         .vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, c::BORDER_STRONG));
 }
 
-/// Toolbar button that opens a popover below itself.
+/// Toolbar button that opens a popover below (or above when near screen bottom) itself.
 fn toolbar_popup(
     ui: &mut egui::Ui,
     label: &str,
     id: &str,
     width: f32,
     add: impl FnOnce(&mut egui::Ui),
-) {
+) -> egui::Response {
     let popup_id = ui.make_persistent_id(id);
     let open = ui.memory(|m| m.is_popup_open(popup_id));
     let resp = theme::pill(ui, label, open, true);
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup_id));
     }
-    egui::popup_below_widget(
+    let screen = ui.ctx().screen_rect();
+    let space_below = screen.bottom() - resp.rect.bottom();
+    let space_above = resp.rect.top() - screen.top();
+    let dir = if space_below < 260.0 && space_above > space_below {
+        egui::AboveOrBelow::Above
+    } else {
+        egui::AboveOrBelow::Below
+    };
+    egui::popup_above_or_below_widget(
         ui,
         popup_id,
         &resp,
+        dir,
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
-            ui.set_width(width.min(ui.ctx().screen_rect().width() - 32.0).max(160.0));
+            ui.set_width(width.min(screen.width() - 32.0).max(160.0));
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             add(ui);
         },
     );
+    resp
 }
 
 fn monitor_label(monitors: &[MonitorInfo], active: u32) -> String {
@@ -1001,10 +1344,50 @@ fn hud_text(text: String) -> egui::Label {
     egui::Label::new(RichText::new(text).size(11.5).color(c::TEXT_2)).extend()
 }
 
-enum RowAction {
-    None,
-    Open,
-    Transfer,
+struct RowOutcome {
+    row_rect: Rect,
+    open: bool,
+    transfer: bool,
+    clicked: bool,
+    drag_started: bool,
+    hovered_drop_dir: Option<(String, String)>,
+}
+
+impl Default for RowOutcome {
+    fn default() -> Self {
+        Self {
+            row_rect: Rect::NOTHING,
+            open: false,
+            transfer: false,
+            clicked: false,
+            drag_started: false,
+            hovered_drop_dir: None,
+        }
+    }
+}
+
+struct PaneRenderOutput {
+    pane_rect: Rect,
+    first_row_rect: Option<Rect>,
+    hovered_dir: Option<(String, String)>,
+}
+
+impl Default for PaneRenderOutput {
+    fn default() -> Self {
+        Self {
+            pane_rect: Rect::NOTHING,
+            first_row_rect: None,
+            hovered_dir: None,
+        }
+    }
+}
+
+struct DualPaneOutcome {
+    hovered_remote_dir: Option<(String, String)>,
+    #[cfg(test)]
+    local_first_row: Option<Rect>,
+    #[cfg(test)]
+    remote_first_row: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1016,6 +1399,137 @@ enum EntryIcon {
     Drive,
     Folder,
     File,
+}
+
+fn format_enqueue_summary(verb: &str, files: usize, dirs: usize) -> Option<String> {
+    match (files, dirs) {
+        (0, 0) => None,
+        (f, 0) => Some(format!("已加入 {f} 个{verb}文件任务")),
+        (0, d) => Some(format!("已加入 {d} 个{verb}文件夹任务")),
+        (f, d) => Some(format!("已加入 {f} 个文件、{d} 个文件夹{verb}任务")),
+    }
+}
+
+fn enqueue_uploads(
+    file_client: &crate::transfer::client_manager::FileClientHandle,
+    items: &[(PathBuf, bool)],
+    remote_dir: &str,
+) -> (usize, usize) {
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    for (path, is_dir) in items {
+        if *is_dir {
+            let path_str = path.to_string_lossy();
+            if crate::transfer::is_windows_drive_root(&path_str) {
+                continue;
+            }
+            file_client.send(FileCommand::UploadDir {
+                local_dir: path.clone(),
+                remote_dir: remote_dir.to_string(),
+            });
+            dirs += 1;
+        } else {
+            file_client.send(FileCommand::UploadFile {
+                local_path: path.clone(),
+                remote_dir: remote_dir.to_string(),
+            });
+            files += 1;
+        }
+    }
+    (files, dirs)
+}
+
+fn enqueue_downloads(
+    file_client: &crate::transfer::client_manager::FileClientHandle,
+    items: &[(String, bool)],
+    local_dir: &Path,
+) -> (usize, usize) {
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    for (remote_path, is_dir) in items {
+        if remote_path.trim().is_empty() || is_drive_root(remote_path) {
+            continue;
+        }
+        if *is_dir {
+            file_client.send(FileCommand::DownloadDir {
+                remote_dir: remote_path.clone(),
+                local_dir: local_dir.to_path_buf(),
+            });
+            dirs += 1;
+        } else {
+            file_client.send(FileCommand::DownloadFile {
+                remote_path: remote_path.clone(),
+                local_dir: local_dir.to_path_buf(),
+            });
+            files += 1;
+        }
+    }
+    (files, dirs)
+}
+
+fn apply_selection_click(
+    entries: &[FileEntry],
+    selected: &mut HashSet<String>,
+    anchor: &mut Option<usize>,
+    idx: usize,
+    mods: Modifiers,
+) {
+    let Some(entry) = entries.get(idx) else {
+        return;
+    };
+    if mods.shift {
+        if let Some(a) = *anchor {
+            selected.clear();
+            let lo = a.min(idx);
+            let hi = a.max(idx).min(entries.len().saturating_sub(1));
+            for item in &entries[lo..=hi] {
+                if !is_drive_root(&item.path) {
+                    selected.insert(item.path.clone());
+                }
+            }
+            return;
+        }
+    }
+    if mods.command || mods.ctrl {
+        if !selected.remove(&entry.path) && !is_drive_root(&entry.path) {
+            selected.insert(entry.path.clone());
+        }
+        *anchor = Some(idx);
+    } else {
+        selected.clear();
+        if !is_drive_root(&entry.path) {
+            selected.insert(entry.path.clone());
+        }
+        *anchor = Some(idx);
+    }
+}
+
+fn collect_drag_items(
+    entries: &[FileEntry],
+    selected: &mut HashSet<String>,
+    anchor: &mut Option<usize>,
+    idx: usize,
+) -> Vec<DragEntryItem> {
+    let Some(entry) = entries.get(idx) else {
+        return Vec::new();
+    };
+    if is_drive_root(&entry.path) {
+        return Vec::new();
+    }
+    if !selected.contains(&entry.path) {
+        selected.clear();
+        selected.insert(entry.path.clone());
+        *anchor = Some(idx);
+    }
+    entries
+        .iter()
+        .filter(|e| selected.contains(&e.path) && !is_drive_root(&e.path))
+        .map(|e| DragEntryItem {
+            name: e.name.clone(),
+            path: e.path.clone(),
+            is_dir: e.is_dir,
+        })
+        .collect()
 }
 
 fn is_drive_root(path: &str) -> bool {
@@ -1081,44 +1595,86 @@ fn classify_entry_icon(entry: &FileEntry, is_root_view: bool) -> EntryIcon {
     EntryIcon::Folder
 }
 
-/// One file / folder row: click a folder to open it, the button transfers a file.
+/// One file / folder row: supports single-click selection, double-click folder open,
+/// drag-and-drop source/target, and one-click transfer button (for files & folders).
+#[allow(clippy::too_many_arguments)]
 fn entry_row(
     ui: &mut egui::Ui,
     idx: usize,
     entry: &FileEntry,
     transfer_label: &str,
     is_root_view: bool,
-) -> RowAction {
-    let mut act = RowAction::None;
-    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0));
+    selected: bool,
+    accept_drop_highlight: bool,
+) -> RowOutcome {
+    let mut out = RowOutcome {
+        row_rect: Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0)),
+        ..Default::default()
+    };
+    let row_rect = out.row_rect;
+    let allow_drag = !is_root_view && !is_drive_root(&entry.path);
+    let sense = if allow_drag {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
     // Registered before the row's own widgets so the transfer button stays clickable on top.
     let mut row = ui.interact(
         row_rect,
         ui.id().with(("entry_row", idx, &entry.name, &entry.path)),
-        Sense::click(),
+        sense,
     );
-    if row.contains_pointer() {
+
+    let pointer_on_row = row.contains_pointer();
+    if accept_drop_highlight && entry.is_dir && pointer_on_row {
+        out.hovered_drop_dir = Some((entry.name.clone(), entry.path.clone()));
+        ui.painter().rect(
+            row_rect,
+            CornerRadius::same(6),
+            c::ACCENT_SOFT,
+            Stroke::new(1.5_f32, c::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    } else if selected {
+        ui.painter().rect(
+            row_rect,
+            CornerRadius::same(6),
+            c::ACCENT_SOFT.gamma_multiply(0.85),
+            Stroke::new(1.0_f32, c::ACCENT.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+    } else if pointer_on_row {
         ui.painter()
             .rect_filled(row_rect, CornerRadius::same(6), c::SURFACE_2);
     }
+
     if entry.is_dir {
-        if row.clicked() {
-            act = RowAction::Open;
-        }
-        row = row.on_hover_cursor(CursorIcon::PointingHand);
-        if is_root_view && is_root_shortcut_name(&entry.name) {
-            row.on_hover_text(&entry.path);
+        if is_root_view {
+            row = row.on_hover_cursor(CursorIcon::PointingHand);
+            if is_root_shortcut_name(&entry.name) {
+                row = row.clone().on_hover_text(&entry.path);
+            }
+        } else {
+            row = row
+                .clone()
+                .on_hover_text("单击选中 · 双击打开 · 拖拽可跨栏传输");
         }
     }
+
     let icon = classify_entry_icon(entry, is_root_view);
+    let mut btn_rect: Option<Rect> = None;
     ui.horizontal(|ui| {
         ui.set_height(28.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(2.0);
-            if !entry.is_dir {
-                if theme::small_button(ui, transfer_label, Kind::Ghost).clicked() {
-                    act = RowAction::Transfer;
+            if !is_root_view && !is_drive_root(&entry.path) {
+                let btn = theme::small_button(ui, transfer_label, Kind::Ghost);
+                btn_rect = Some(btn.rect);
+                if btn.clicked() {
+                    out.transfer = true;
                 }
+            }
+            if !entry.is_dir {
                 ui.label(theme::faint(format_bytes(entry.size)));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1134,7 +1690,30 @@ fn entry_row(
             });
         });
     });
-    act
+
+    if !out.transfer {
+        if is_root_view {
+            if entry.is_dir && (row.clicked() || row.double_clicked()) {
+                out.open = true;
+            }
+        } else {
+            if entry.is_dir && row.double_clicked() {
+                out.open = true;
+            } else if row.clicked_by(PointerButton::Primary) {
+                out.clicked = true;
+            }
+            if allow_drag && row.drag_started_by(PointerButton::Primary) {
+                let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+                let started_on_btn = press_origin
+                    .zip(btn_rect)
+                    .is_some_and(|(p, r)| r.contains(p));
+                if !started_on_btn {
+                    out.drag_started = true;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Small painted vector icon (emoji glyphs render tiny and skewed at this size).
@@ -1490,21 +2069,189 @@ fn path_bar_with_shortcuts(
     navigate_to
 }
 
-fn pane_frame() -> Frame {
+fn pane_frame(highlighted: bool) -> Frame {
+    if highlighted {
+        Frame::new()
+            .fill(Color32::from_rgb(14, 26, 28))
+            .stroke(Stroke::new(2.0_f32, c::ACCENT))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+    } else {
+        Frame::new()
+            .fill(c::FIELD)
+            .stroke(Stroke::new(1.0_f32, c::BORDER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+    }
+}
+
+fn render_drop_hint_banner(ui: &mut egui::Ui, text: String) {
     Frame::new()
-        .fill(c::FIELD)
-        .stroke(Stroke::new(1.0_f32, c::BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
+        .fill(c::ACCENT_SOFT)
+        .stroke(Stroke::new(1.0_f32, c::ACCENT.gamma_multiply(0.7)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(RichText::new(text).size(12.0).color(c::ACCENT_HOVER)).truncate(),
+            );
+        });
+}
+
+fn render_create_dir_inline(
+    ui: &mut egui::Ui,
+    state: &mut RemoteViewState,
+    side: PaneSide,
+    parent_dir: &str,
+    file_client: &crate::transfer::client_manager::FileClientHandle,
+) {
+    let Some((active_side, _)) = &state.creating_dir else {
+        return;
+    };
+    if *active_side != side {
+        return;
+    }
+    let mut name_buf = state
+        .creating_dir
+        .as_ref()
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default();
+    let mut commit = false;
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let w = (ui.available_width() - 96.0).max(80.0);
+        let ed = theme::text_input(ui, &mut name_buf, w, "输入新文件夹名称");
+        if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            commit = true;
+        }
+        if theme::small_button(ui, "确定", Kind::Primary).clicked() {
+            commit = true;
+        }
+        if theme::small_button(ui, "取消", Kind::Ghost).clicked() {
+            cancel = true;
+        }
+    });
+    if cancel {
+        state.creating_dir = None;
+        return;
+    }
+    if commit {
+        state.creating_dir = None;
+        if parent_dir.trim().is_empty() {
+            let msg = "请先进入目标文件夹后再新建".to_string();
+            match side {
+                PaneSide::Local => state.local_error = Some(msg),
+                PaneSide::Remote => *file_client.remote_error.lock().unwrap() = Some(msg),
+            }
+            return;
+        }
+        let clean_name = match crate::transfer::validate_new_folder_name(&name_buf) {
+            Ok(name) => name.to_string(),
+            Err(e) => {
+                match side {
+                    PaneSide::Local => state.local_error = Some(e.to_string()),
+                    PaneSide::Remote => *file_client.remote_error.lock().unwrap() = Some(e.to_string()),
+                }
+                return;
+            }
+        };
+        match side {
+            PaneSide::Local => {
+                let target = Path::new(parent_dir).join(&clean_name);
+                if let Err(e) = std::fs::create_dir_all(&target) {
+                    state.local_error = Some(format!("创建文件夹失败: {e}"));
+                } else {
+                    state.refresh_local_dir();
+                }
+            }
+            PaneSide::Remote => {
+                file_client.send(FileCommand::CreateRemoteDir {
+                    parent_dir: parent_dir.to_string(),
+                    name: clean_name,
+                });
+            }
+        }
+        return;
+    }
+    if let Some((_, buf)) = &mut state.creating_dir {
+        *buf = name_buf;
+    }
+}
+
+fn render_selection_action_bar(
+    ui: &mut egui::Ui,
+    state: &mut RemoteViewState,
+    side: PaneSide,
+    is_root: bool,
+    entries: &[FileEntry],
+    selected_count: usize,
+    transfer_btn_label: String,
+) -> (bool, bool) {
+    let mut trigger_transfer = false;
+    let mut toggle_all = false;
+    let selectable_total = if is_root {
+        0
+    } else {
+        entries.iter().filter(|e| !is_drive_root(&e.path)).count()
+    };
+    let all_selected = selectable_total > 0 && selected_count >= selectable_total;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .add_enabled(
+                selectable_total > 0,
+                egui::Button::new(
+                    RichText::new(if all_selected { "取消全选" } else { "全选" }).size(12.5),
+                )
+                .min_size(vec2(52.0, 24.0)),
+            )
+            .clicked()
+        {
+            toggle_all = true;
+        }
+        if ui
+            .add_enabled(
+                !is_root,
+                egui::Button::new(RichText::new("新建文件夹").size(12.5)).min_size(vec2(72.0, 24.0)),
+            )
+            .clicked()
+        {
+            state.creating_dir = Some((side, String::new()));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let can_transfer = !is_root && selected_count > 0;
+            let btn = ui.add_enabled_ui(can_transfer, |ui| {
+                theme::small_button(
+                    ui,
+                    transfer_btn_label,
+                    if can_transfer { Kind::Primary } else { Kind::Secondary },
+                )
+            });
+            if btn.inner.clicked() {
+                trigger_transfer = true;
+            }
+        });
+    });
+
+    (toggle_all, trigger_transfer)
 }
 
 fn local_pane(
     ui: &mut egui::Ui,
     state: &mut RemoteViewState,
-    session: &ViewerSessionHandle,
+    file_client: &crate::transfer::client_manager::FileClientHandle,
     list_h: f32,
-) {
-    pane_frame().show(ui, |ui| {
+) -> PaneRenderOutput {
+    let mut out = PaneRenderOutput::default();
+    let active_remote_drag = state
+        .file_drag
+        .as_ref()
+        .is_some_and(|d| d.source == PaneSide::Remote);
+
+    let frame_resp = pane_frame(false).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(theme::bold("本地电脑").size(14.0));
@@ -1539,76 +2286,200 @@ fn local_pane(
         if let Some(err) = &state.local_error {
             ui.label(RichText::new(err).size(12.5).color(c::DANGER));
         }
+
         let is_root = state.local_dir.trim().is_empty();
         let entries = state.local_entries.clone();
-        let cur_remote_dir = session.file_client.remote_dir.lock().unwrap().clone();
+        let sel_count = if is_root {
+            0
+        } else {
+            entries
+                .iter()
+                .filter(|e| state.local_selected.contains(&e.path))
+                .count()
+        };
+        let upload_label = if sel_count > 0 {
+            format!("上传所选 ({sel_count}) →")
+        } else {
+            "上传所选 →".into()
+        };
+        let (toggle_all, trigger_upload) = render_selection_action_bar(
+            ui,
+            state,
+            PaneSide::Local,
+            is_root,
+            &entries,
+            sel_count,
+            upload_label,
+        );
+        if toggle_all {
+            let selectable: Vec<String> = entries
+                .iter()
+                .filter(|e| !is_drive_root(&e.path))
+                .map(|e| e.path.clone())
+                .collect();
+            if sel_count >= selectable.len() && !selectable.is_empty() {
+                state.local_selected.clear();
+                state.local_anchor_idx = None;
+            } else {
+                state.local_selected = selectable.into_iter().collect();
+            }
+        }
+        render_create_dir_inline(ui, state, PaneSide::Local, &cur_local_dir, file_client);
+
+        let cur_remote_dir = file_client.remote_dir.lock().unwrap().clone();
+        if trigger_upload {
+            let items: Vec<(PathBuf, bool)> = entries
+                .iter()
+                .filter(|e| state.local_selected.contains(&e.path) && !is_drive_root(&e.path))
+                .map(|e| (PathBuf::from(&e.path), e.is_dir))
+                .collect();
+            let (f_cnt, d_cnt) = enqueue_uploads(file_client, &items, &cur_remote_dir);
+            if let Some(note) = format_enqueue_summary("上传", f_cnt, d_cnt) {
+                state.drop_notice = Some(note);
+            }
+        }
+
+        let mut nav_target: Option<String> = None;
+        let mut clicked_idx: Option<usize> = None;
+        let mut drag_start_idx: Option<usize> = None;
+        let mut quick_transfer_item: Option<(PathBuf, bool)> = None;
+        let mods = ui.input(|i| i.modifiers);
+
         egui::ScrollArea::vertical()
             .id_salt("local_entries")
             .max_height(list_h)
             .auto_shrink([false, false])
+            .drag_to_scroll(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if entries.is_empty() {
                     ui.label(theme::faint("（空）"));
                 }
                 for (idx, entry) in entries.iter().enumerate() {
-                    match entry_row(ui, idx, entry, "上传 →", is_root) {
-                        RowAction::Open => {
-                            state.navigate_local_dir(entry.path.clone());
-                        }
-                        RowAction::Transfer => {
-                            session.file_client.send(FileCommand::UploadFile {
-                                local_path: PathBuf::from(&entry.path),
-                                remote_dir: cur_remote_dir.clone(),
-                            });
-                        }
-                        RowAction::None => {}
+                    let selected = !is_root && state.local_selected.contains(&entry.path);
+                    let row = entry_row(
+                        ui,
+                        idx,
+                        entry,
+                        "上传 →",
+                        is_root,
+                        selected,
+                        active_remote_drag,
+                    );
+                    if idx == 0 {
+                        out.first_row_rect = Some(row.row_rect);
+                    }
+                    if let Some(dir) = row.hovered_drop_dir {
+                        out.hovered_dir = Some(dir);
+                    }
+                    if row.open {
+                        nav_target = Some(entry.path.clone());
+                    } else if row.transfer {
+                        quick_transfer_item = Some((PathBuf::from(&entry.path), entry.is_dir));
+                    } else if row.clicked {
+                        clicked_idx = Some(idx);
+                    }
+                    if row.drag_started {
+                        drag_start_idx = Some(idx);
+                    }
+                }
+                if ui.available_height() > 6.0 {
+                    let blank = ui.allocate_response(
+                        vec2(ui.available_width(), ui.available_height()),
+                        Sense::click(),
+                    );
+                    if blank.clicked() {
+                        state.local_selected.clear();
+                        state.local_anchor_idx = None;
                     }
                 }
             });
+
+        if let Some(target) = nav_target {
+            state.navigate_local_dir(target);
+        } else if let Some((path, is_dir)) = quick_transfer_item {
+            let (f_cnt, d_cnt) = enqueue_uploads(file_client, &[(path, is_dir)], &cur_remote_dir);
+            if let Some(note) = format_enqueue_summary("上传", f_cnt, d_cnt) {
+                state.drop_notice = Some(note);
+            }
+        } else if let Some(idx) = clicked_idx {
+            apply_selection_click(
+                &entries,
+                &mut state.local_selected,
+                &mut state.local_anchor_idx,
+                idx,
+                mods,
+            );
+        }
+        if let Some(idx) = drag_start_idx {
+            let items = collect_drag_items(
+                &entries,
+                &mut state.local_selected,
+                &mut state.local_anchor_idx,
+                idx,
+            );
+            if !items.is_empty() {
+                state.file_drag = Some(InternalFileDrag {
+                    source: PaneSide::Local,
+                    items,
+                });
+            }
+        }
     });
+
+    out.pane_rect = frame_resp.response.rect;
+    if active_remote_drag && (ui.rect_contains_pointer(out.pane_rect) || out.hovered_dir.is_some()) {
+        ui.painter().rect_stroke(
+            out.pane_rect,
+            CornerRadius::same(10),
+            Stroke::new(2.0_f32, c::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    out
 }
 
 fn remote_pane(
     ui: &mut egui::Ui,
     state: &mut RemoteViewState,
-    session: &ViewerSessionHandle,
+    file_client: &crate::transfer::client_manager::FileClientHandle,
     list_h: f32,
-) {
-    pane_frame().show(ui, |ui| {
+    os_dragging_files: bool,
+) -> PaneRenderOutput {
+    let mut out = PaneRenderOutput::default();
+    let active_local_drag = state
+        .file_drag
+        .as_ref()
+        .is_some_and(|d| d.source == PaneSide::Local);
+    let accept_drop = active_local_drag || os_dragging_files;
+
+    let frame_resp = pane_frame(false).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let cur_remote_dir = session.file_client.remote_dir.lock().unwrap().clone();
+        let cur_remote_dir = file_client.remote_dir.lock().unwrap().clone();
         ui.horizontal(|ui| {
             ui.label(theme::bold("远程电脑").size(14.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::small_button(ui, "刷新", Kind::Ghost).clicked() {
                     state.remote_dir_input = cur_remote_dir.clone();
-                    session
-                        .file_client
-                        .send(FileCommand::ListRemoteDir(cur_remote_dir.clone()));
+                    file_client.send(FileCommand::ListRemoteDir(cur_remote_dir.clone()));
                 }
                 if theme::small_button(ui, "上级", Kind::Ghost).clicked() {
                     let next = Path::new(cur_remote_dir.trim())
                         .parent()
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    session.file_client.send(FileCommand::ListRemoteDir(next));
+                    file_client.send(FileCommand::ListRemoteDir(next));
                 }
                 if theme::small_button(ui, "此电脑", Kind::Ghost).clicked() {
                     if cur_remote_dir.trim().is_empty() {
                         state.remote_dir_input.clear();
                     }
-                    session
-                        .file_client
-                        .send(FileCommand::ListRemoteDir(String::new()));
+                    file_client.send(FileCommand::ListRemoteDir(String::new()));
                 }
             });
         });
-        let remote_roots = session.file_client.remote_roots.lock().unwrap().clone();
-        let remote_loading = session
-            .file_client
-            .remote_loading
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let remote_roots = file_client.remote_roots.lock().unwrap().clone();
+        let remote_loading = file_client.remote_loading.load(Ordering::Relaxed);
         if let Some(target) = path_bar_with_shortcuts(
             ui,
             "remote_path_bar",
@@ -1617,9 +2488,7 @@ fn remote_pane(
             &remote_roots,
             remote_loading,
         ) {
-            session
-                .file_client
-                .send(FileCommand::ListRemoteDir(target));
+            file_client.send(FileCommand::ListRemoteDir(target));
         }
 
         if remote_loading {
@@ -1628,44 +2497,445 @@ fn remote_pane(
                 ui.label(theme::faint("正在读取远程目录…"));
             });
         }
-        if let Some(err) = session.file_client.remote_error.lock().unwrap().clone() {
+        if let Some(err) = file_client.remote_error.lock().unwrap().clone() {
             ui.label(RichText::new(err).size(12.5).color(c::DANGER));
         }
 
         let is_root = cur_remote_dir.trim().is_empty();
-        let r_entries = session.file_client.remote_entries.lock().unwrap().clone();
+        let r_entries = file_client.remote_entries.lock().unwrap().clone();
+        let sel_count = if is_root {
+            0
+        } else {
+            r_entries
+                .iter()
+                .filter(|e| state.remote_selected.contains(&e.path))
+                .count()
+        };
+        let dl_label = if sel_count > 0 {
+            format!("← 下载所选 ({sel_count})")
+        } else {
+            "← 下载所选".into()
+        };
+        let (toggle_all, trigger_download) = render_selection_action_bar(
+            ui,
+            state,
+            PaneSide::Remote,
+            is_root,
+            &r_entries,
+            sel_count,
+            dl_label,
+        );
+        if toggle_all {
+            let selectable: Vec<String> = r_entries
+                .iter()
+                .filter(|e| !is_drive_root(&e.path))
+                .map(|e| e.path.clone())
+                .collect();
+            if sel_count >= selectable.len() && !selectable.is_empty() {
+                state.remote_selected.clear();
+                state.remote_anchor_idx = None;
+            } else {
+                state.remote_selected = selectable.into_iter().collect();
+            }
+        }
+        render_create_dir_inline(ui, state, PaneSide::Remote, &cur_remote_dir, file_client);
+
+        let local_target_dir = if state.local_dir.trim().is_empty() {
+            crate::transfer::default_receive_dir()
+        } else {
+            PathBuf::from(&state.local_dir)
+        };
+        if trigger_download {
+            let items: Vec<(String, bool)> = r_entries
+                .iter()
+                .filter(|e| state.remote_selected.contains(&e.path) && !is_drive_root(&e.path))
+                .map(|e| (e.path.clone(), e.is_dir))
+                .collect();
+            let (f_cnt, d_cnt) = enqueue_downloads(file_client, &items, &local_target_dir);
+            if let Some(note) = format_enqueue_summary("下载", f_cnt, d_cnt) {
+                state.drop_notice = Some(note);
+            }
+        }
+
+        let mut nav_target: Option<String> = None;
+        let mut clicked_idx: Option<usize> = None;
+        let mut drag_start_idx: Option<usize> = None;
+        let mut quick_transfer_item: Option<(String, bool)> = None;
+        let mods = ui.input(|i| i.modifiers);
+
         egui::ScrollArea::vertical()
             .id_salt("remote_entries")
             .max_height(list_h)
             .auto_shrink([false, false])
+            .drag_to_scroll(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if r_entries.is_empty() {
                     ui.label(theme::faint("（空）"));
                 }
                 for (idx, entry) in r_entries.iter().enumerate() {
-                    match entry_row(ui, idx, entry, "← 下载", is_root) {
-                        RowAction::Open => {
-                            session
-                                .file_client
-                                .send(FileCommand::ListRemoteDir(entry.path.clone()));
-                        }
-                        RowAction::Transfer => {
-                            let local_target_dir = if state.local_dir.trim().is_empty() {
-                                crate::transfer::default_receive_dir()
-                            } else {
-                                PathBuf::from(&state.local_dir)
-                            };
-                            session.file_client.send(FileCommand::DownloadFile {
-                                remote_path: entry.path.clone(),
-                                local_dir: local_target_dir,
-                            });
-                        }
-                        RowAction::None => {}
+                    let selected = !is_root && state.remote_selected.contains(&entry.path);
+                    let row = entry_row(
+                        ui,
+                        idx,
+                        entry,
+                        "← 下载",
+                        is_root,
+                        selected,
+                        accept_drop,
+                    );
+                    if idx == 0 {
+                        out.first_row_rect = Some(row.row_rect);
+                    }
+                    if let Some(dir) = row.hovered_drop_dir {
+                        out.hovered_dir = Some(dir);
+                    }
+                    if row.open {
+                        nav_target = Some(entry.path.clone());
+                    } else if row.transfer {
+                        quick_transfer_item = Some((entry.path.clone(), entry.is_dir));
+                    } else if row.clicked {
+                        clicked_idx = Some(idx);
+                    }
+                    if row.drag_started {
+                        drag_start_idx = Some(idx);
+                    }
+                }
+                if ui.available_height() > 6.0 {
+                    let blank = ui.allocate_response(
+                        vec2(ui.available_width(), ui.available_height()),
+                        Sense::click(),
+                    );
+                    if blank.clicked() {
+                        state.remote_selected.clear();
+                        state.remote_anchor_idx = None;
                     }
                 }
             });
+
+        if let Some(target) = nav_target {
+            file_client.send(FileCommand::ListRemoteDir(target));
+        } else if let Some((path, is_dir)) = quick_transfer_item {
+            let (f_cnt, d_cnt) =
+                enqueue_downloads(file_client, &[(path, is_dir)], &local_target_dir);
+            if let Some(note) = format_enqueue_summary("下载", f_cnt, d_cnt) {
+                state.drop_notice = Some(note);
+            }
+        } else if let Some(idx) = clicked_idx {
+            apply_selection_click(
+                &r_entries,
+                &mut state.remote_selected,
+                &mut state.remote_anchor_idx,
+                idx,
+                mods,
+            );
+        }
+        if let Some(idx) = drag_start_idx {
+            let items = collect_drag_items(
+                &r_entries,
+                &mut state.remote_selected,
+                &mut state.remote_anchor_idx,
+                idx,
+            );
+            if !items.is_empty() {
+                state.file_drag = Some(InternalFileDrag {
+                    source: PaneSide::Remote,
+                    items,
+                });
+            }
+        }
     });
+
+    out.pane_rect = frame_resp.response.rect;
+    if accept_drop && (ui.rect_contains_pointer(out.pane_rect) || out.hovered_dir.is_some()) {
+        ui.painter().rect_stroke(
+            out.pane_rect,
+            CornerRadius::same(10),
+            Stroke::new(2.0_f32, c::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    out
+}
+
+fn render_dual_pane_file_transfer(
+    ui: &mut egui::Ui,
+    state: &mut RemoteViewState,
+    file_client: &crate::transfer::client_manager::FileClientHandle,
+    list_h: f32,
+    os_dragging_files: bool,
+) -> DualPaneOutcome {
+    let mut local_out = PaneRenderOutput::default();
+    let mut remote_out = PaneRenderOutput::default();
+
+    ui.columns(2, |cols| {
+        local_out = cols[0]
+            .push_id("local_pane", |ui| local_pane(ui, state, file_client, list_h))
+            .inner;
+        remote_out = cols[1]
+            .push_id("remote_pane", |ui| {
+                remote_pane(ui, state, file_client, list_h, os_dragging_files)
+            })
+            .inner;
+    });
+
+    if let Some(drag) = state.file_drag.clone() {
+        let count = drag.items.len();
+        let has_dir = drag.items.iter().any(|i| i.is_dir);
+        let hint = match drag.source {
+            PaneSide::Local => format!(
+                "正在拖动 {} 项{} → 拖到右侧远程电脑面板（或目标文件夹）松开即可上传",
+                count,
+                if has_dir { "（含文件夹）" } else { "" }
+            ),
+            PaneSide::Remote => format!(
+                "正在拖动 {} 项{} → 拖到左侧本地电脑面板（或目标文件夹）松开即可下载",
+                count,
+                if has_dir { "（含文件夹）" } else { "" }
+            ),
+        };
+        ui.add_space(4.0);
+        render_drop_hint_banner(ui, hint);
+    }
+
+    if let Some(drag) = state.file_drag.clone() {
+        let ctx = ui.ctx();
+        let pointer_pos = ctx
+            .pointer_interact_pos()
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+
+        if let Some(pos) = pointer_pos {
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("file_drag_ghost"));
+            let painter = ctx.layer_painter(layer);
+            let title = if drag.items.len() == 1 {
+                let item = &drag.items[0];
+                if item.is_dir {
+                    format!("📁 {}", item.name)
+                } else {
+                    format!("📄 {}", item.name)
+                }
+            } else {
+                let verb = match drag.source {
+                    PaneSide::Local => "上传",
+                    PaneSide::Remote => "下载",
+                };
+                format!("{verb} {} 个项目", drag.items.len())
+            };
+            let badge_text = match (drag.source, &remote_out.hovered_dir, &local_out.hovered_dir) {
+                (PaneSide::Local, Some((name, _)), _) => format!("放入文件夹：{name}"),
+                (PaneSide::Local, None, _) if remote_out.pane_rect.contains(pos) => {
+                    "松开立即上传".into()
+                }
+                (PaneSide::Remote, _, Some((name, _))) => format!("放入文件夹：{name}"),
+                (PaneSide::Remote, _, None) if local_out.pane_rect.contains(pos) => {
+                    "松开立即下载".into()
+                }
+                _ => "拖向对面面板…".into(),
+            };
+            let full = format!("{title}  ·  {badge_text}");
+            let galley = painter.layout_no_wrap(
+                full,
+                egui::FontId::proportional(13.0),
+                c::TEXT,
+            );
+            let box_rect = Rect::from_min_size(
+                pos + vec2(14.0, 14.0),
+                galley.size() + vec2(20.0, 12.0),
+            );
+            painter.rect(
+                box_rect,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(18, 32, 34, 240),
+                Stroke::new(1.5_f32, c::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(box_rect.min + vec2(10.0, 6.0), galley, c::TEXT);
+        }
+
+        let released = ctx.input(|i| i.pointer.primary_released() || !i.pointer.primary_down());
+        if released {
+            match drag.source {
+                PaneSide::Local => {
+                    let hit_remote = remote_out.hovered_dir.is_some()
+                        || pointer_pos.is_some_and(|p| remote_out.pane_rect.contains(p));
+                    if hit_remote {
+                        let target_remote = remote_out
+                            .hovered_dir
+                            .as_ref()
+                            .map(|(_, p)| p.clone())
+                            .unwrap_or_else(|| file_client.remote_dir.lock().unwrap().clone());
+                        let items: Vec<(PathBuf, bool)> = drag
+                            .items
+                            .iter()
+                            .map(|i| (PathBuf::from(&i.path), i.is_dir))
+                            .collect();
+                        let (f_cnt, d_cnt) = enqueue_uploads(file_client, &items, &target_remote);
+                        state.drop_notice = format_enqueue_summary("上传", f_cnt, d_cnt);
+                    }
+                }
+                PaneSide::Remote => {
+                    let hit_local = local_out.hovered_dir.is_some()
+                        || pointer_pos.is_some_and(|p| local_out.pane_rect.contains(p));
+                    if hit_local {
+                        let target_local = local_out
+                            .hovered_dir
+                            .as_ref()
+                            .map(|(_, p)| PathBuf::from(p))
+                            .unwrap_or_else(|| {
+                                if state.local_dir.trim().is_empty() {
+                                    crate::transfer::default_receive_dir()
+                                } else {
+                                    PathBuf::from(&state.local_dir)
+                                }
+                            });
+                        let items: Vec<(String, bool)> = drag
+                            .items
+                            .iter()
+                            .map(|i| (i.path.clone(), i.is_dir))
+                            .collect();
+                        let (f_cnt, d_cnt) = enqueue_downloads(file_client, &items, &target_local);
+                        state.drop_notice = format_enqueue_summary("下载", f_cnt, d_cnt);
+                    }
+                }
+            }
+            state.file_drag = None;
+        }
+    }
+
+    DualPaneOutcome {
+        hovered_remote_dir: remote_out.hovered_dir,
+        #[cfg(test)]
+        local_first_row: local_out.first_row_rect,
+        #[cfg(test)]
+        remote_first_row: remote_out.first_row_rect,
+    }
+}
+
+fn handle_subwindow_os_drop(
+    sub_ctx: &egui::Context,
+    state: &mut RemoteViewState,
+    session: &ViewerSessionHandle,
+    remote_hovered_dir: Option<(String, String)>,
+) {
+    let (hovered_count, dropped_files) =
+        sub_ctx.input(|i| (i.raw.hovered_files.len(), i.raw.dropped_files.clone()));
+    if hovered_count > 0 {
+        let target_label = remote_hovered_dir
+            .as_ref()
+            .map(|(name, _)| format!("目标文件夹「{name}」"))
+            .unwrap_or_else(|| "当前远程目录".into());
+        egui::Area::new(egui::Id::new("subwindow_os_drop_overlay"))
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(sub_ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(16, 44, 41, 240))
+                    .stroke(Stroke::new(1.5_f32, c::ACCENT))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(24, 18))
+                    .shadow(overlay_shadow())
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(theme::title(format!(
+                                "松开鼠标，上传 {hovered_count} 个文件/文件夹到{target_label}"
+                            )));
+                            ui.label(theme::muted("支持文件夹递归传输 · SHA-256 校验 · 断点续传"));
+                        });
+                    });
+            });
+    }
+    if !dropped_files.is_empty() {
+        let target_remote = remote_hovered_dir
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| session.file_client.remote_dir.lock().unwrap().clone());
+        let items: Vec<(PathBuf, bool)> = dropped_files
+            .into_iter()
+            .filter_map(|df| {
+                let p = df.path?;
+                if p.is_dir() {
+                    Some((p, true))
+                } else if p.is_file() {
+                    Some((p, false))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (f_cnt, d_cnt) = enqueue_uploads(&session.file_client, &items, &target_remote);
+        if f_cnt + d_cnt > 0 {
+            state.drop_notice = format_enqueue_summary("上传", f_cnt, d_cnt);
+        }
+    }
+}
+
+fn render_file_manager_contents(
+    ui: &mut egui::Ui,
+    state: &mut RemoteViewState,
+    session: &ViewerSessionHandle,
+    os_dragging_files: bool,
+) -> Option<(String, String)> {
+    let records = session.file_client.transfers.lock().unwrap().clone();
+    let avail_h = ui.available_height();
+    let queue_h = if records.is_empty() {
+        0.0
+    } else {
+        (avail_h * 0.28).clamp(72.0, 190.0)
+    };
+    let list_h = (avail_h - 245.0 - queue_h).clamp(110.0, 520.0);
+    let mut remote_hovered_dir = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("file_window_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            file_channel_bar(ui, state, session);
+            ui.add_space(4.0);
+
+            remote_hovered_dir = render_dual_pane_file_transfer(
+                ui,
+                state,
+                &session.file_client,
+                list_h,
+                os_dragging_files,
+            )
+            .hovered_remote_dir;
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::subheading("传输队列"));
+                theme::hint(ui, "支持左右互拖文件/文件夹，或直接从桌面拖入文件/文件夹上传");
+                let has_finished = records.iter().any(|r| {
+                    !matches!(r.state, TransferState::Queued | TransferState::Active)
+                });
+                if has_finished {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::small_button(ui, "清除已完成", Kind::Ghost).clicked() {
+                            session.file_client.send(FileCommand::ClearFinished);
+                        }
+                    });
+                }
+            });
+            if records.is_empty() {
+                ui.label(theme::faint("暂无传输任务"));
+            } else {
+                transfer_queue(ui, session, records, queue_h);
+            }
+        });
+
+    remote_hovered_dir
+}
+
+static FILE_VIEWPORT_ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
+
+fn cached_window_icon() -> Arc<egui::IconData> {
+    Arc::clone(FILE_VIEWPORT_ICON.get_or_init(|| {
+        Arc::new(egui::IconData {
+            rgba: crate::ui::tray::build_tray_icon_rgba(),
+            width: 32,
+            height: 32,
+        })
+    }))
 }
 
 fn render_file_manager_window(
@@ -1677,67 +2947,94 @@ fn render_file_manager_window(
     if remote_dir != state.last_synced_remote_dir {
         state.remote_dir_input = remote_dir.clone();
         state.last_synced_remote_dir = remote_dir.clone();
+        state.remote_selected.clear();
+        state.remote_anchor_idx = None;
+        if matches!(state.creating_dir, Some((PaneSide::Remote, _))) {
+            state.creating_dir = None;
+        }
     }
 
-    // Keep the whole window inside the viewport and below the floating toolbar, so its title
-    // bar and close button stay reachable on small screens.
-    let screen = ctx.screen_rect();
-    let area = Rect::from_min_max(
-        pos2(screen.left() + 8.0, screen.top() + 56.0),
-        pos2(screen.right() - 8.0, screen.bottom() - 8.0),
-    );
-    // Window sizes are for the content: leave room for the title bar and frame margins.
-    let max_content = (area.size() - vec2(36.0, 80.0)).max(vec2(240.0, 160.0));
-    let records = session.file_client.transfers.lock().unwrap().clone();
+    let seq = session
+        .file_client
+        .local_refresh_seq
+        .load(Ordering::Relaxed);
+    if seq != state.last_local_refresh_seq {
+        state.last_local_refresh_seq = seq;
+        state.refresh_local_dir();
+    }
 
-    let mut open = state.show_file_panel;
-    egui::Window::new("文件传输")
-        .id(egui::Id::new("file_transfer_window"))
-        .constrain_to(area)
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(area.center())
-        .open(&mut open)
-        .default_size(vec2(880.0, 560.0).min(max_content))
-        .min_size(vec2(480.0, 220.0).min(max_content))
-        .max_size(max_content)
-        .resizable(true)
-        .collapsible(false)
-        .show(ctx, |ui| {
-            // The file lists take the height that is left; on tiny screens the whole window
-            // content scrolls instead of being cut off.
-            let avail_h = ui.available_height();
-            let queue_h = if records.is_empty() {
-                0.0
-            } else {
-                (avail_h * 0.3).clamp(60.0, 170.0)
-            };
-            let list_h = (avail_h - 210.0 - queue_h).clamp(80.0, 520.0);
-            egui::ScrollArea::vertical()
-                .id_salt("file_window_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    file_channel_bar(ui, state, session);
-                    ui.add_space(4.0);
+    let vp_id = file_transfer_viewport_id();
+    let root_center = ctx
+        .input(|i| i.viewport().outer_rect)
+        .map(|r| r.center())
+        .unwrap_or_else(|| pos2(0.0, 0.0));
+    let (init_size, min_size) = if let Some(work) =
+        crate::ui::screen::work_area_points(root_center, ctx.pixels_per_point())
+    {
+        let max_fit = (work.size() - vec2(40.0, 60.0)).max(vec2(480.0, 320.0));
+        (
+            vec2(940.0, 640.0).min(max_fit),
+            vec2(600.0, 400.0).min(max_fit),
+        )
+    } else {
+        (vec2(940.0, 640.0), vec2(600.0, 400.0))
+    };
 
-                    ui.columns(2, |cols| {
-                        cols[0].push_id("local_pane", |ui| local_pane(ui, state, session, list_h));
-                        cols[1]
-                            .push_id("remote_pane", |ui| remote_pane(ui, state, session, list_h));
-                    });
+    let builder = ViewportBuilder::default()
+        .with_title(format!("文件传输 — {}", session.peer_name))
+        .with_inner_size(init_size)
+        .with_min_inner_size(min_size)
+        .with_drag_and_drop(true)
+        .with_icon(cached_window_icon());
 
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(theme::subheading("传输队列"));
-                        theme::hint(ui, "也可以把本地文件直接拖进远控画面上传");
-                    });
-                    if records.is_empty() {
-                        ui.label(theme::faint("暂无传输任务"));
-                    } else {
-                        transfer_queue(ui, session, records, queue_h);
-                    }
+    ctx.show_viewport_immediate(vp_id, builder, |sub_ctx, class| {
+        if class == ViewportClass::Embedded {
+            let screen = sub_ctx.screen_rect();
+            let area = Rect::from_min_max(
+                pos2(screen.left() + 8.0, screen.top() + 56.0),
+                pos2(screen.right() - 8.0, screen.bottom() - 8.0),
+            );
+            let max_content = (area.size() - vec2(36.0, 80.0)).max(vec2(240.0, 160.0));
+            let mut open = state.show_file_panel;
+            egui::Window::new("文件传输")
+                .id(egui::Id::new("file_transfer_window"))
+                .constrain_to(area)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(area.center())
+                .open(&mut open)
+                .default_size(vec2(880.0, 560.0).min(max_content))
+                .min_size(vec2(480.0, 220.0).min(max_content))
+                .max_size(max_content)
+                .resizable(true)
+                .collapsible(false)
+                .show(sub_ctx, |ui| {
+                    let os_hover = !sub_ctx.input(|i| i.raw.hovered_files.is_empty());
+                    let _ = render_file_manager_contents(ui, state, session, os_hover);
                 });
-        });
-    state.show_file_panel = open;
+            state.show_file_panel = open;
+            if !open {
+                state.file_drag = None;
+                state.creating_dir = None;
+            }
+            return;
+        }
+
+        if sub_ctx.input(|i| i.viewport().close_requested()) {
+            state.show_file_panel = false;
+            state.file_drag = None;
+            state.creating_dir = None;
+            return;
+        }
+
+        let os_hover = !sub_ctx.input(|i| i.raw.hovered_files.is_empty());
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(c::BG).inner_margin(Margin::same(12)))
+            .show(sub_ctx, |ui| {
+                let remote_drop_dir =
+                    render_file_manager_contents(ui, state, session, os_hover);
+                handle_subwindow_os_drop(sub_ctx, state, session, remote_drop_dir);
+            });
+    });
 }
 
 /// Transfer channel + file relay picker (+ drop notice). The picker moves to a second line when
@@ -1833,9 +3130,11 @@ fn transfer_queue(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            let dir_tag = match rec.direction {
-                                TransferDirection::Upload => "上传",
-                                TransferDirection::Download => "下载",
+                            let dir_tag = match (rec.direction, rec.is_dir) {
+                                (TransferDirection::Upload, true) => "上传 · 文件夹",
+                                (TransferDirection::Upload, false) => "上传",
+                                (TransferDirection::Download, true) => "下载 · 文件夹",
+                                (TransferDirection::Download, false) => "下载",
                             };
                             theme::tag(ui, dir_tag);
                             // Status first (right-aligned), so a long file name is truncated.
@@ -1859,6 +3158,17 @@ fn transfer_queue(
                                 format_bytes(rec.transferred_bytes),
                                 format_bytes(rec.total_bytes)
                             )));
+                            if rec.is_dir {
+                                let files_note = if rec.failed_files > 0 {
+                                    format!(
+                                        "{}/{} 文件 · {} 失败",
+                                        rec.completed_files, rec.total_files, rec.failed_files
+                                    )
+                                } else {
+                                    format!("{}/{} 文件", rec.completed_files, rec.total_files)
+                                };
+                                ui.label(theme::faint(files_note));
+                            }
                             ui.label(theme::faint(&rec.via_label));
                             if rec.resumed {
                                 theme::chip(ui, "断点续传", c::WARN, Color32::from_rgb(52, 40, 18));
@@ -1872,6 +3182,11 @@ fn transfer_queue(
                                 );
                             }
                         });
+                        if let Some(cur) = &rec.current_file {
+                            ui.add(
+                                egui::Label::new(theme::faint(format!("当前：{cur}"))).truncate(),
+                            );
+                        }
                         let bar = match rec.state {
                             TransferState::Done => c::OK,
                             TransferState::Failed(_) => c::DANGER,
@@ -1907,6 +3222,11 @@ fn transfer_status(
             );
         }
         TransferState::Queued => {
+            if theme::small_button(ui, "取消", Kind::Ghost).clicked() {
+                session
+                    .file_client
+                    .send(FileCommand::Cancel(rec.transfer_id));
+            }
             ui.label(theme::faint("排队中…"));
         }
         TransferState::Done => {
@@ -2020,6 +3340,39 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn pointer_btn_bit(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Primary => 1 << 0,
+        PointerButton::Secondary => 1 << 1,
+        PointerButton::Middle => 1 << 2,
+        PointerButton::Extra1 => 1 << 3,
+        PointerButton::Extra2 => 1 << 4,
+    }
+}
+
+fn release_remote_inputs(state: &mut RemoteViewState, session: &ViewerSessionHandle) {
+    let mut lifted = Vec::new();
+    state.keys.release_all(&mut lifted);
+    for ev in lifted {
+        session.send(ViewerCommand::Input(ev));
+    }
+    for (bit, btn) in [
+        (1u8 << 0, MouseBtn::Left),
+        (1u8 << 1, MouseBtn::Right),
+        (1u8 << 2, MouseBtn::Middle),
+        (1u8 << 3, MouseBtn::X1),
+        (1u8 << 4, MouseBtn::X2),
+    ] {
+        if (state.remote_buttons_down & bit) != 0 {
+            state.remote_buttons_down &= !bit;
+            session.send(ViewerCommand::Input(InputEvent::MouseButton {
+                button: btn,
+                pressed: false,
+            }));
+        }
+    }
+}
+
 fn forward_inputs(
     ctx: &egui::Context,
     state: &mut RemoteViewState,
@@ -2029,9 +3382,15 @@ fn forward_inputs(
     special_keys: &[RawSpecialKey],
     lock_key_msgs: &[(u16, bool)],
 ) {
+    let fg_kind = foreground_window_kind();
+    if any_child_viewport_focused(ctx) || fg_kind == ForegroundWindowKind::ChildOwned {
+        release_remote_inputs(state, session);
+        return;
+    }
+
     let mut events_to_send = Vec::new();
     let (kbd_locks, gks_locks, kbd_ok) = read_viewer_lock_states();
-    let fg_owned = current_thread_owns_foreground();
+    let fg_owned = fg_kind == ForegroundWindowKind::Root;
     let mut egui_focused = false;
     let mut window_focused = false;
 
@@ -2094,12 +3453,41 @@ fn forward_inputs(
                     pressed,
                     ..
                 } => {
-                    if !*pressed || (pointer_in_video && video_rect.contains(*pos)) {
-                        if video_rect.width() > 1.0 && video_rect.height() > 1.0 {
-                            let nx =
-                                ((pos.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0);
-                            let ny =
-                                ((pos.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0);
+                    let bit = pointer_btn_bit(*button);
+                    if *pressed {
+                        if pointer_in_video
+                            && video_rect.contains(*pos)
+                            && !state.last_toolbar_rect.contains(*pos)
+                        {
+                            state.remote_buttons_down |= bit;
+                            if video_rect.width() > 1.0 && video_rect.height() > 1.0 {
+                                let nx = ((pos.x - video_rect.min.x) / video_rect.width())
+                                    .clamp(0.0, 1.0);
+                                let ny = ((pos.y - video_rect.min.y) / video_rect.height())
+                                    .clamp(0.0, 1.0);
+                                state.last_norm_pos = Some((nx, ny));
+                                events_to_send.push(InputEvent::MouseMove {
+                                    norm_x: nx,
+                                    norm_y: ny,
+                                });
+                            }
+                            events_to_send.push(InputEvent::MouseButton {
+                                button: map_pointer_btn(*button),
+                                pressed: true,
+                            });
+                        }
+                    } else if (state.remote_buttons_down & bit) != 0 {
+                        state.remote_buttons_down &= !bit;
+                        if pointer_in_video
+                            && video_rect.contains(*pos)
+                            && video_rect.width() > 1.0
+                            && video_rect.height() > 1.0
+                        {
+                            let nx = ((pos.x - video_rect.min.x) / video_rect.width())
+                                .clamp(0.0, 1.0);
+                            let ny = ((pos.y - video_rect.min.y) / video_rect.height())
+                                .clamp(0.0, 1.0);
+                            state.last_norm_pos = Some((nx, ny));
                             events_to_send.push(InputEvent::MouseMove {
                                 norm_x: nx,
                                 norm_y: ny,
@@ -2107,7 +3495,7 @@ fn forward_inputs(
                         }
                         events_to_send.push(InputEvent::MouseButton {
                             button: map_pointer_btn(*button),
-                            pressed: *pressed,
+                            pressed: false,
                         });
                     }
                 }
@@ -2266,13 +3654,27 @@ fn resolve_window_focused(egui_focused: bool, fg_owned: bool, has_blur_ev: bool)
     egui_focused || (fg_owned && !has_blur_ev)
 }
 
-fn current_thread_owns_foreground() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ForegroundWindowKind {
+    Root,
+    ChildOwned,
+    External,
+}
+
+fn foreground_window_kind() -> ForegroundWindowKind {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
-            return false;
+            return ForegroundWindowKind::External;
         }
-        GetWindowThreadProcessId(fg, None) == GetCurrentThreadId()
+        if GetWindowThreadProcessId(fg, None) != GetCurrentThreadId() {
+            return ForegroundWindowKind::External;
+        }
+        if crate::win32_raw::window_text(fg) == crate::ui::tray::MAIN_WINDOW_TITLE {
+            ForegroundWindowKind::Root
+        } else {
+            ForegroundWindowKind::ChildOwned
+        }
     }
 }
 
@@ -3934,5 +5336,860 @@ mod tests {
             gks,
             "viewer GetKeyboardState must match GetKeyState on a fresh thread (catches windows-0.58 as_ptr readonly UB under opt-level=3)"
         );
+    }
+
+    fn make_test_file_client(
+        remote_dir: &str,
+        remote_entries: Vec<FileEntry>,
+    ) -> (
+        crate::transfer::client_manager::FileClientHandle,
+        tokio::sync::mpsc::UnboundedReceiver<FileCommand>,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::{Arc, Mutex};
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = crate::transfer::client_manager::FileClientHandle {
+            cmd_tx,
+            remote_dir: Arc::new(Mutex::new(remote_dir.to_string())),
+            remote_entries: Arc::new(Mutex::new(remote_entries)),
+            remote_roots: Arc::new(Mutex::new(Vec::new())),
+            remote_error: Arc::new(Mutex::new(None)),
+            remote_loading: Arc::new(AtomicBool::new(false)),
+            local_refresh_seq: Arc::new(AtomicU64::new(0)),
+            transfers: Arc::new(Mutex::new(Vec::new())),
+            active_via_label: Arc::new(Mutex::new("test-relay".into())),
+            cancel_flags: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        };
+        (handle, cmd_rx)
+    }
+
+    fn make_test_session(
+        remote_dir: &str,
+    ) -> (
+        ViewerSessionHandle,
+        tokio::sync::mpsc::UnboundedReceiver<ViewerCommand>,
+        tokio::sync::mpsc::UnboundedReceiver<FileCommand>,
+    ) {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (file_client, file_rx) = make_test_file_client(remote_dir, Vec::new());
+        let session = ViewerSessionHandle {
+            peer_name: "TestPeer".into(),
+            via_label: "test-relay".into(),
+            reconnect_target: ReconnectTarget::Direct,
+            latest_frame: Arc::new(Mutex::new(None)),
+            hud: Arc::new(Mutex::new(HudStats::default())),
+            remote_monitors: Arc::new(Mutex::new(Vec::new())),
+            active_monitor: Arc::new(Mutex::new(0)),
+            vdd_info: Arc::new(Mutex::new(None)),
+            disconnected_reason: Arc::new(Mutex::new(None)),
+            cmd_tx,
+            file_client,
+            clipboard_enabled: Arc::new(AtomicBool::new(true)),
+            available_relays: Vec::new(),
+            current_ctrl_relay_id: None,
+        };
+        (session, cmd_rx, file_rx)
+    }
+
+    fn pointer_press(pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+        ]
+    }
+
+    fn pointer_release(pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            },
+        ]
+    }
+
+    fn pointer_click(pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
+        let mut ev = pointer_press(pos, modifiers);
+        ev.extend(pointer_release(pos, modifiers));
+        ev
+    }
+
+    #[test]
+    fn clamp_toolbar_pos_keeps_bar_inside_viewport() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let bar = vec2(400.0, 40.0);
+        let top_left = clamp_toolbar_pos(pos2(-50.0, -30.0), bar, screen, 6.0);
+        assert_eq!(top_left, pos2(6.0, 6.0));
+        let bot_right = clamp_toolbar_pos(pos2(950.0, 690.0), bar, screen, 6.0);
+        assert_eq!(bot_right, pos2(594.0, 654.0));
+        // Narrow viewport smaller than bar still pins left edge inside screen.
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 400.0));
+        assert_eq!(clamp_toolbar_pos(pos2(100.0, 10.0), bar, narrow, 6.0).x, 6.0);
+    }
+
+    #[test]
+    fn hud_pos_flips_above_toolbar_near_bottom_edge() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let hud = vec2(320.0, 72.0);
+        let top_bar = Rect::from_min_size(pos2(300.0, 10.0), vec2(400.0, 40.0));
+        let p1 = hud_pos_for_toolbar(top_bar, hud, screen);
+        assert!(p1.y >= top_bar.bottom());
+
+        let bottom_bar = Rect::from_min_size(pos2(300.0, 648.0), vec2(400.0, 40.0));
+        let p2 = hud_pos_for_toolbar(bottom_bar, hud, screen);
+        assert!(p2.y + hud.y <= bottom_bar.top());
+    }
+
+    #[test]
+    fn toolbar_buttons_clickable_and_handle_drags_and_resets() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut st = RemoteViewState::new(60, 4000, 0, None);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let mut handle_rect = Rect::NOTHING;
+        let mut chevron_rect = Rect::NOTHING;
+
+        for pass in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let res = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |ui, _, rects| {
+                        let b = theme::pill(ui, "详情", false, false);
+                        rects.push(b.rect);
+                    });
+                    if pass == 1 {
+                        handle_rect = res.handle_rect;
+                        chevron_rect = res.chevron_rect;
+                    }
+                },
+            );
+        }
+
+        // Click chevron button: must not be swallowed by background drag.
+        let chev_c = chevron_rect.center();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_click(chev_c, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |ui, _, rects| {
+                    let b = theme::pill(ui, "详情", false, false);
+                    rects.push(b.rect);
+                });
+            },
+        );
+        assert!(st.toolbar_collapsed, "chevron click should toggle toolbar_collapsed");
+
+        // Expand back so handle stays steady and drag handle by (+120, +90).
+        st.toolbar_collapsed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let res = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |_, _, _| {});
+                handle_rect = res.handle_rect;
+            },
+        );
+
+        let start = handle_rect.center();
+        let dest = start + vec2(120.0, 90.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_press(start, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |_, _, _| {});
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::PointerMoved(dest)],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |_, _, _| {});
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_release(dest, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |_, _, _| {});
+            },
+        );
+        let moved_pos = st.toolbar_pos.expect("dragging handle should set toolbar_pos");
+        assert!(moved_pos.x > 10.0 && moved_pos.y > 50.0, "moved_pos={moved_pos:?}");
+
+        // Render one pass at moved position to learn exact updated handle_rect, then double-click it.
+        let mut moved_handle_rect = Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(9.9),
+                ..Default::default()
+            },
+            |ctx| {
+                let res = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |_, _, _| {});
+                moved_handle_rect = res.handle_rect;
+            },
+        );
+        let dbl_pos = moved_handle_rect.center();
+        for (t, ev) in [
+            (10.00, pointer_press(dbl_pos, Modifiers::NONE)),
+            (10.02, pointer_release(dbl_pos, Modifiers::NONE)),
+            (10.05, pointer_press(dbl_pos, Modifiers::NONE)),
+            (10.07, pointer_release(dbl_pos, Modifiers::NONE)),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: ev,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_toolbar_area(ctx, &mut st, "TestHost", "Relay", c::OK, |_, _, _| {});
+                },
+            );
+        }
+        assert!(
+            st.toolbar_pos.is_none(),
+            "double-clicking grip handle must reset toolbar_pos to default center"
+        );
+    }
+
+    #[test]
+    fn toolbar_drag_does_not_leak_mouse_events_to_remote() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let (session, mut cmd_rx, _file_rx) = make_test_session(r"D:\remote");
+        let mut st = RemoteViewState::new(60, 4000, 0, None);
+        let tex = ctx.load_texture(
+            "test_frame",
+            ColorImage::new([64, 64], Color32::BLACK),
+            TextureOptions::LINEAR,
+        );
+        st.texture = Some(tex);
+        st.tex_dims = (64, 64);
+
+        let mut handle_rect = Rect::NOTHING;
+        let tex_id = st.texture.as_ref().unwrap().id();
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let tb = render_toolbar_area(ctx, &mut st, "Peer", "Direct", c::OK, |_, _, _| {});
+                    handle_rect = tb.handle_rect;
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let vr = ui.available_rect_before_wrap();
+                            let resp = ui.allocate_rect(vr, Sense::click_and_drag());
+                            present_video(
+                                ctx,
+                                ui,
+                                &mut st,
+                                &session,
+                                tex_id,
+                                vr,
+                                &resp,
+                                true,
+                                &[],
+                                &[],
+                            );
+                        });
+                },
+            );
+        }
+        while cmd_rx.try_recv().is_ok() {}
+
+        let start = handle_rect.center();
+        let drag_to = start + vec2(90.0, 60.0);
+        for (t, ev) in [
+            (1.0, pointer_press(start, Modifiers::NONE)),
+            (1.02, vec![Event::PointerMoved(drag_to)]),
+            (1.04, pointer_release(drag_to, Modifiers::NONE)),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    focused: true,
+                    events: ev,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_toolbar_area(ctx, &mut st, "Peer", "Direct", c::OK, |_, _, _| {});
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let vr = ui.available_rect_before_wrap();
+                            let resp = ui.allocate_rect(vr, Sense::click_and_drag());
+                            present_video(
+                                ctx,
+                                ui,
+                                &mut st,
+                                &session,
+                                tex_id,
+                                vr,
+                                &resp,
+                                true,
+                                &[],
+                                &[],
+                            );
+                        });
+                },
+            );
+        }
+
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let ViewerCommand::Input(ev) = cmd {
+                assert!(
+                    !matches!(
+                        ev,
+                        InputEvent::MouseMove { .. }
+                            | InputEvent::MouseButton { .. }
+                            | InputEvent::MouseWheel { .. }
+                    ),
+                    "toolbar drag/release leaked remote mouse event: {ev:?}"
+                );
+            }
+        }
+        assert_eq!(st.remote_buttons_down, 0);
+
+        // Press on video canvas, move onto toolbar, and release on toolbar:
+        // must send MouseButton(true), no MouseMove onto toolbar, and clean MouseButton(false).
+        let video_pt = pos2(100.0, 350.0);
+        let on_bar = st.last_toolbar_rect.center();
+        for (t, ev) in [
+            (2.0, pointer_press(video_pt, Modifiers::NONE)),
+            (2.02, pointer_release(on_bar, Modifiers::NONE)),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    focused: true,
+                    events: ev,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_toolbar_area(ctx, &mut st, "Peer", "Direct", c::OK, |_, _, _| {});
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let vr = ui.available_rect_before_wrap();
+                            let resp = ui.allocate_rect(vr, Sense::click_and_drag());
+                            present_video(
+                                ctx,
+                                ui,
+                                &mut st,
+                                &session,
+                                tex_id,
+                                vr,
+                                &resp,
+                                true,
+                                &[],
+                                &[],
+                            );
+                        });
+                },
+            );
+        }
+        let mut saw_press = false;
+        let mut saw_release = false;
+        while let Ok(ViewerCommand::Input(ev)) = cmd_rx.try_recv() {
+            match ev {
+                InputEvent::MouseButton {
+                    button: MouseBtn::Left,
+                    pressed: true,
+                } => saw_press = true,
+                InputEvent::MouseButton {
+                    button: MouseBtn::Left,
+                    pressed: false,
+                } => saw_release = true,
+                InputEvent::MouseMove { norm_x, norm_y } => {
+                    assert!(
+                        (norm_x * 1000.0 - video_pt.x).abs() < 2.0
+                            && (norm_y * 700.0 - video_pt.y).abs() < 2.0,
+                        "release on toolbar must not warp pointer onto toolbar coords: ({norm_x}, {norm_y})"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_press && saw_release);
+        assert_eq!(st.remote_buttons_down, 0);
+    }
+
+    #[test]
+    fn child_viewport_focus_blocks_keyboard_and_close_aux_windows_resets_state() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let (session, mut cmd_rx, _file_rx) = make_test_session(r"D:\remote");
+        let mut st = RemoteViewState::new(60, 4000, 0, None);
+        st.remote_buttons_down = 1 << 0; // Left button held before child window steals focus
+        // Press Ctrl+V while main remote viewport is focused so KeyForwarder tracks held shortcut + modifier.
+        let ctrl_mod = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                modifiers: ctrl_mod,
+                events: vec![Event::Key {
+                    key: Key::V,
+                    physical_key: Some(Key::V),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_mod,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                forward_inputs(
+                    ctx,
+                    &mut st,
+                    &session,
+                    Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+                    false,
+                    &[],
+                    &[],
+                );
+            },
+        );
+        while cmd_rx.try_recv().is_ok() {}
+
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            ViewportId::ROOT,
+            egui::ViewportInfo {
+                focused: Some(false),
+                ..Default::default()
+            },
+        );
+        viewports.insert(
+            file_transfer_viewport_id(),
+            egui::ViewportInfo {
+                focused: Some(true),
+                ..Default::default()
+            },
+        );
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            focused: false,
+            viewports,
+            events: vec![Event::Key {
+                key: Key::B,
+                physical_key: Some(Key::B),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            forward_inputs(
+                ctx,
+                &mut st,
+                &session,
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+                false,
+                &[],
+                &[],
+            );
+        });
+
+        let mut released_left = false;
+        let mut released_v = false;
+        let mut released_ctrl = false;
+        while let Ok(ViewerCommand::Input(ev)) = cmd_rx.try_recv() {
+            match ev {
+                InputEvent::MouseButton {
+                    button: MouseBtn::Left,
+                    pressed: false,
+                } => released_left = true,
+                InputEvent::Key {
+                    vk: VK_V,
+                    pressed: false,
+                    ..
+                } => released_v = true,
+                InputEvent::Key {
+                    vk: VK_LCONTROL,
+                    pressed: false,
+                    ..
+                } => released_ctrl = true,
+                InputEvent::Key { pressed: true, .. } => {
+                    panic!("child viewport focus must block key presses: {ev:?}");
+                }
+                _ => {}
+            }
+        }
+        assert!(released_left, "child focus must release held remote mouse button");
+        assert!(released_v && released_ctrl, "child focus must release held shortcut/modifier");
+        assert_eq!(st.remote_buttons_down, 0);
+
+        st.show_file_panel = true;
+        st.show_vdd_window = true;
+        st.file_drag = Some(InternalFileDrag {
+            source: PaneSide::Local,
+            items: Vec::new(),
+        });
+        st.creating_dir = Some((PaneSide::Remote, "draft".into()));
+        st.close_aux_windows();
+        assert!(!st.show_file_panel);
+        assert!(!st.show_vdd_window);
+        assert!(st.file_drag.is_none());
+        assert!(st.creating_dir.is_none());
+    }
+
+    #[test]
+    fn subwindow_os_drop_enqueues_folder_and_file() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let tmp = std::env::temp_dir().join(format!("fdesk_sub_drop_{}", uuid::Uuid::new_v4()));
+        let drop_dir = tmp.join("asset_dir");
+        let drop_file = tmp.join("note.txt");
+        std::fs::create_dir_all(&drop_dir).unwrap();
+        std::fs::write(&drop_file, b"payload").unwrap();
+
+        let (session, _cmd_rx, mut file_rx) = make_test_session(r"D:\remote");
+        let mut st = RemoteViewState::new(60, 4000, 0, None);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+            dropped_files: vec![
+                egui::DroppedFile {
+                    path: Some(drop_dir.clone()),
+                    ..Default::default()
+                },
+                egui::DroppedFile {
+                    path: Some(drop_file.clone()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |sub_ctx| {
+            handle_subwindow_os_drop(
+                sub_ctx,
+                &mut st,
+                &session,
+                Some(("sub".into(), r"D:\remote\sub".into())),
+            );
+        });
+
+        match file_rx.try_recv().expect("expected UploadDir") {
+            FileCommand::UploadDir {
+                local_dir,
+                remote_dir,
+            } => {
+                assert_eq!(local_dir, drop_dir);
+                assert_eq!(remote_dir, r"D:\remote\sub");
+            }
+            other => panic!("unexpected FileCommand: {other:?}"),
+        }
+        match file_rx.try_recv().expect("expected UploadFile") {
+            FileCommand::UploadFile {
+                local_path,
+                remote_dir,
+            } => {
+                assert_eq!(local_path, drop_file);
+                assert_eq!(remote_dir, r"D:\remote\sub");
+            }
+            other => panic!("unexpected FileCommand: {other:?}"),
+        }
+        assert!(st.drop_notice.is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_select_click_ctrl_shift_behavior() {
+        let entries = vec![
+            test_entry("dir_a", r"D:\dir_a", true),
+            test_entry("file_1.txt", r"D:\file_1.txt", false),
+            test_entry("file_2.txt", r"D:\file_2.txt", false),
+            test_entry("dir_b", r"D:\dir_b", true),
+        ];
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+
+        apply_selection_click(&entries, &mut selected, &mut anchor, 1, Modifiers::NONE);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains(r"D:\file_1.txt"));
+
+        apply_selection_click(&entries, &mut selected, &mut anchor, 3, Modifiers::SHIFT);
+        assert_eq!(selected.len(), 3);
+        assert!(selected.contains(r"D:\file_1.txt"));
+        assert!(selected.contains(r"D:\file_2.txt"));
+        assert!(selected.contains(r"D:\dir_b"));
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        apply_selection_click(&entries, &mut selected, &mut anchor, 2, ctrl);
+        assert!(!selected.contains(r"D:\file_2.txt"));
+        apply_selection_click(&entries, &mut selected, &mut anchor, 0, ctrl);
+        assert!(selected.contains(r"D:\dir_a"));
+    }
+
+    #[test]
+    fn root_view_drive_cannot_be_dragged() {
+        let roots = vec![
+            test_entry("桌面", r"C:\Users\alice\Desktop", true),
+            test_entry("本地磁盘 (C:)", r"C:\", true),
+        ];
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+        let items = collect_drag_items(&roots, &mut selected, &mut anchor, 1);
+        assert!(items.is_empty());
+
+        let (fc, _rx) = make_test_file_client("", roots);
+        assert_eq!(enqueue_uploads(&fc, &[(PathBuf::from(r"C:\"), true)], r"D:\dst"), (0, 0));
+        assert_eq!(enqueue_downloads(&fc, &[(r"C:\".into(), true)], Path::new(r"D:\dst")), (0, 0));
+    }
+
+    #[test]
+    fn external_dropped_dir_enqueues_upload_dir() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_drop_dir_{}", uuid::Uuid::new_v4()));
+        let folder = tmp.join("my_folder");
+        let file = tmp.join("hello.txt");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, b"hi").unwrap();
+
+        let (fc, mut rx) = make_test_file_client(r"D:\remote", Vec::new());
+        let (f, d) = enqueue_uploads(&fc, &[(folder.clone(), true), (file.clone(), false)], r"D:\remote");
+        assert_eq!((f, d), (1, 1));
+        assert!(matches!(rx.try_recv().unwrap(), FileCommand::UploadDir { local_dir, .. } if local_dir == folder));
+        assert!(matches!(rx.try_recv().unwrap(), FileCommand::UploadFile { local_path, .. } if local_path == file));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pane_drag_local_to_remote_and_into_subfolder() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 560.0));
+
+        let local_entries = vec![
+            test_entry("local_folder", r"C:\src\local_folder", true),
+            test_entry("a.txt", r"C:\src\a.txt", false),
+        ];
+        let remote_entries = vec![
+            test_entry("sub_target", r"D:\remote\sub_target", true),
+            test_entry("r.txt", r"D:\remote\r.txt", false),
+        ];
+
+        let mut st = RemoteViewState::new(60, 4000, 0, None);
+        st.local_dir = r"C:\src".into();
+        st.local_dir_input = r"C:\src".into();
+        st.local_entries = local_entries;
+        let (fc, mut rx) = make_test_file_client(r"D:\remote", remote_entries);
+
+        // Pass 0 & 1: render to learn exact row positions in both columns.
+        let mut local_row_rect = Rect::NOTHING;
+        let mut remote_row_rect = Rect::NOTHING;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                        if let Some(r) = out.local_first_row {
+                            local_row_rect = r;
+                        }
+                        if let Some(r) = out.remote_first_row {
+                            remote_row_rect = r;
+                        }
+                    });
+                },
+            );
+        }
+        assert_ne!(local_row_rect, Rect::NOTHING, "missing local first row");
+        assert_ne!(remote_row_rect, Rect::NOTHING, "missing remote first row");
+        let local_folder_pos = pos2(local_row_rect.left() + 60.0, local_row_rect.center().y);
+        let remote_sub_pos = pos2(remote_row_rect.left() + 60.0, remote_row_rect.center().y);
+
+        // Now perform real drag from local_folder -> remote blank area (bottom of right pane).
+        let remote_blank_pos = pos2(630.0, 320.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_press(local_folder_pos, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::PointerMoved(remote_blank_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        assert!(st.file_drag.is_some(), "drag should have started from local_folder");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_release(remote_blank_pos, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        assert!(st.file_drag.is_none());
+        match rx.try_recv().expect("expected UploadDir to current remote_dir") {
+            FileCommand::UploadDir {
+                local_dir,
+                remote_dir,
+            } => {
+                assert_eq!(local_dir, PathBuf::from(r"C:\src\local_folder"));
+                assert_eq!(remote_dir, r"D:\remote");
+            }
+            other => panic!("unexpected FileCommand: {other:?}"),
+        }
+
+        // Drag local_folder -> remote subfolder `sub_target`.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_press(local_folder_pos, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::PointerMoved(remote_sub_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_release(remote_sub_pos, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        match rx.try_recv().expect("expected UploadDir into sub_target") {
+            FileCommand::UploadDir {
+                local_dir,
+                remote_dir,
+            } => {
+                assert_eq!(local_dir, PathBuf::from(r"C:\src\local_folder"));
+                assert_eq!(remote_dir, r"D:\remote\sub_target");
+            }
+            other => panic!("unexpected FileCommand: {other:?}"),
+        }
+
+        // Drag remote `sub_target` -> local `local_folder`.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_press(remote_sub_pos, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::PointerMoved(local_folder_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_release(local_folder_pos, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_dual_pane_file_transfer(ui, &mut st, &fc, 300.0, false);
+                });
+            },
+        );
+        match rx.try_recv().expect("expected DownloadDir into local_folder") {
+            FileCommand::DownloadDir {
+                remote_dir,
+                local_dir,
+            } => {
+                assert_eq!(remote_dir, r"D:\remote\sub_target");
+                assert_eq!(local_dir, PathBuf::from(r"C:\src\local_folder"));
+            }
+            other => panic!("unexpected FileCommand: {other:?}"),
+        }
     }
 }

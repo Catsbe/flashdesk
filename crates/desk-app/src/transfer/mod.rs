@@ -73,6 +73,11 @@ pub struct TransferRecord {
     pub local_path: String,
     pub remote_path: String,
     pub direction: TransferDirection,
+    pub is_dir: bool,
+    pub total_files: usize,
+    pub completed_files: usize,
+    pub current_file: Option<String>,
+    pub failed_files: usize,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
     pub speed_mbps: f32,
@@ -80,6 +85,200 @@ pub struct TransferRecord {
     pub resumed: bool,
     pub sha256_verified: bool,
     pub state: TransferState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTreeFile {
+    pub abs_path: PathBuf,
+    pub rel_dir: String,
+    pub file_name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalDirTree {
+    pub root_name: String,
+    pub files: Vec<LocalTreeFile>,
+    pub empty_dirs: Vec<String>,
+    pub total_bytes: u64,
+    pub skipped_symlinks: usize,
+}
+
+pub const MAX_TRANSFER_DIR_DEPTH: usize = 64;
+
+pub fn is_windows_drive_root(path: &str) -> bool {
+    let t = path.trim();
+    let bytes = t.as_bytes();
+    (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+pub fn join_win_path(base: &str, rel: &str) -> Result<String> {
+    let base_trimmed = base.trim();
+    anyhow::ensure!(!base_trimmed.is_empty(), "目标基路径不能为空");
+    let mut base_norm = base_trimmed.replace('/', "\\");
+    if is_windows_drive_root(&base_norm) {
+        let drive = base_norm.chars().next().unwrap();
+        base_norm = format!("{drive}:\\");
+    } else {
+        while base_norm.ends_with('\\') {
+            base_norm.pop();
+        }
+    }
+
+    let rel_norm = rel.trim().replace('/', "\\");
+    if rel_norm.is_empty() {
+        return Ok(base_norm);
+    }
+    anyhow::ensure!(
+        !rel_norm.starts_with('\\') && !rel_norm.contains(':'),
+        "非法的相对路径: {rel}"
+    );
+    let mut parts = Vec::new();
+    for seg in rel_norm.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        anyhow::ensure!(seg != "..", "相对路径不允许包含上级引用 '..': {rel}");
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Ok(base_norm);
+    }
+    let joined_rel = parts.join("\\");
+    if base_norm.ends_with('\\') {
+        Ok(format!("{base_norm}{joined_rel}"))
+    } else {
+        Ok(format!("{base_norm}\\{joined_rel}"))
+    }
+}
+
+pub fn pick_default_root_dir(roots: &[FileEntry]) -> Option<String> {
+    for target in ["桌面", "下载", "文档"] {
+        if let Some(entry) = roots.iter().find(|e| {
+            e.is_dir
+                && (e.name == target || e.name.starts_with(&format!("{target} ")))
+                && !e.path.trim().is_empty()
+        }) {
+            return Some(entry.path.clone());
+        }
+    }
+    roots
+        .iter()
+        .find(|e| e.is_dir && !e.path.trim().is_empty() && !is_windows_drive_root(&e.path))
+        .map(|e| e.path.clone())
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn scan_local_dir_tree(root: &Path) -> Result<LocalDirTree> {
+    let root_str = root.to_string_lossy();
+    anyhow::ensure!(
+        !is_windows_drive_root(&root_str),
+        "不支持直接将磁盘根目录作为文件夹传输: {}",
+        root.display()
+    );
+    let root_meta = std::fs::symlink_metadata(root)
+        .with_context(|| format!("无法读取文件夹信息: {}", root.display()))?;
+    anyhow::ensure!(
+        !is_symlink_or_reparse(&root_meta),
+        "不支持直接传输符号链接或挂载点目录: {}",
+        root.display()
+    );
+    anyhow::ensure!(
+        root_meta.is_dir(),
+        "目标不是文件夹: {}",
+        root.display()
+    );
+    let root_name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .context("无法解析文件夹名称")?;
+
+    let mut files = Vec::new();
+    let mut empty_dirs = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut skipped_symlinks = 0usize;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+
+    while let Some((dir_abs, rel_dir, depth)) = stack.pop() {
+        anyhow::ensure!(
+            depth <= MAX_TRANSFER_DIR_DEPTH,
+            "目录层级超过最大深度({MAX_TRANSFER_DIR_DEPTH}层): {}",
+            dir_abs.display()
+        );
+        let mut child_dirs = Vec::new();
+        let mut has_any_file = false;
+
+        let rd = std::fs::read_dir(&dir_abs)
+            .with_context(|| format!("无法读取目录: {}", dir_abs.display()))?;
+        for item in rd {
+            let entry = item.with_context(|| format!("读取目录项失败: {}", dir_abs.display()))?;
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if is_symlink_or_reparse(&meta) {
+                skipped_symlinks += 1;
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if meta.is_dir() {
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}\\{name}")
+                };
+                child_dirs.push((path, child_rel, depth + 1));
+            } else if meta.is_file() {
+                has_any_file = true;
+                let size = meta.len();
+                total_bytes = total_bytes.saturating_add(size);
+                files.push(LocalTreeFile {
+                    abs_path: path,
+                    rel_dir: rel_dir.clone(),
+                    file_name: name,
+                    size,
+                });
+            }
+        }
+
+        if !has_any_file && child_dirs.is_empty() {
+            empty_dirs.push(rel_dir);
+        } else {
+            for child in child_dirs {
+                stack.push(child);
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir).then(a.file_name.cmp(&b.file_name)));
+    empty_dirs.sort();
+    Ok(LocalDirTree {
+        root_name,
+        files,
+        empty_dirs,
+        total_bytes,
+        skipped_symlinks,
+    })
 }
 
 pub fn part_and_meta_paths(final_path: &Path) -> (PathBuf, PathBuf) {
@@ -505,6 +704,38 @@ fn build_root_entries(folders: &UserKnownFolders, drives: Vec<FileEntry>) -> Vec
     entries
 }
 
+fn is_hidden_system_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let attrs = meta.file_attributes();
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && (attrs & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN)) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+pub fn validate_new_folder_name(name: &str) -> Result<&str> {
+    let trimmed = name.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "文件夹名称不能为空");
+    anyhow::ensure!(
+        trimmed != "." && trimmed != "..",
+        "非法的文件夹名称: {trimmed}"
+    );
+    const INVALID_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    anyhow::ensure!(
+        !trimmed.chars().any(|c| INVALID_CHARS.contains(&c) || c.is_control()),
+        "文件夹名称包含非法字符: {trimmed}"
+    );
+    Ok(trimmed)
+}
+
 pub fn list_local_dir(path: &str) -> Result<Vec<FileEntry>> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -521,6 +752,11 @@ pub fn list_local_dir(path: &str) -> Result<Vec<FileEntry>> {
         .with_context(|| format!("无法读取目录: {}", dir_path.display()))?
     {
         let Ok(entry) = item else { continue };
+        if let Ok(smeta) = std::fs::symlink_metadata(entry.path()) {
+            if is_hidden_system_reparse_point(&smeta) {
+                continue;
+            }
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let meta = entry.metadata().ok();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
@@ -558,11 +794,16 @@ pub fn list_local_dir(path: &str) -> Result<Vec<FileEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfer::client_manager::{run_download_over_stream, run_upload_over_stream};
-    use crate::transfer::host_handler::run_host_file_session;
+    use crate::transfer::client_manager::{
+        apply_cancel_command, run_download_dir_over_stream, run_download_dir_with_reconnect,
+        run_download_over_stream, run_upload_dir_over_stream, run_upload_dir_with_caps,
+        run_upload_over_stream, send_create_remote_dir, SafeFileReader,
+    };
+    use crate::transfer::host_handler::{run_host_file_session, run_host_file_session_legacy};
     use protocol::auth::RootKeypair;
     use protocol::noise::NoiseStream;
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     async fn make_paired_noise_streams() -> (
         NoiseStream<tokio::io::DuplexStream>,
@@ -595,7 +836,8 @@ mod tests {
         let (viewer_ns, host_ns) = make_paired_noise_streams().await;
         let host_task = tokio::spawn(run_host_file_session(host_ns));
 
-        let (mut r, mut w, _) = viewer_ns.into_split();
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
         let records = Arc::new(Mutex::new(Vec::new()));
         let cancel = Arc::new(AtomicBool::new(false));
         let tid = Uuid::new_v4();
@@ -650,7 +892,8 @@ mod tests {
         let (viewer_ns, host_ns) = make_paired_noise_streams().await;
         let host_task = tokio::spawn(run_host_file_session(host_ns));
 
-        let (mut r, mut w, _) = viewer_ns.into_split();
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
         let records = Arc::new(Mutex::new(Vec::new()));
         let cancel = Arc::new(AtomicBool::new(false));
         let tid = Uuid::new_v4();
@@ -695,7 +938,8 @@ mod tests {
         let (viewer_ns, host_ns) = make_paired_noise_streams().await;
         let host_task = tokio::spawn(run_host_file_session(host_ns));
 
-        let (mut r, mut w, _) = viewer_ns.into_split();
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
         let records = Arc::new(Mutex::new(Vec::new()));
         let cancel = Arc::new(AtomicBool::new(false));
         let tid = Uuid::new_v4();
@@ -889,6 +1133,527 @@ mod tests {
         drop(r);
         drop(w);
         host_task.abort();
+    }
+
+    #[test]
+    fn join_win_path_handles_slashes_and_rejects_traversal() {
+        assert_eq!(join_win_path(r"C:\", "foo").unwrap(), r"C:\foo");
+        assert_eq!(join_win_path("d:", "a/b").unwrap(), r"d:\a\b");
+        assert_eq!(join_win_path(r"D:\work\", r"sub\c.txt").unwrap(), r"D:\work\sub\c.txt");
+        assert_eq!(join_win_path(r"D:\work\", "").unwrap(), r"D:\work");
+        assert!(join_win_path(r"D:\work", r"..\evil").is_err());
+        assert!(join_win_path(r"D:\work", r"\abs").is_err());
+        assert!(join_win_path(r"D:\work", r"C:\evil").is_err());
+    }
+
+    #[test]
+    fn scan_local_dir_tree_collects_nested_and_empty_dirs() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_scan_{}", Uuid::new_v4()));
+        let bundle = tmp.join("my_bundle");
+        let sub_a = bundle.join("sub_a");
+        let empty_sub = bundle.join("empty_sub").join("deep_empty");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&empty_sub).unwrap();
+        std::fs::write(bundle.join("root.txt"), b"hello").unwrap();
+        std::fs::write(sub_a.join("inner.bin"), b"world123").unwrap();
+
+        let tree = scan_local_dir_tree(&bundle).unwrap();
+        assert_eq!(tree.root_name, "my_bundle");
+        assert_eq!(tree.files.len(), 2);
+        assert_eq!(tree.total_bytes, 13);
+        assert_eq!(tree.empty_dirs, vec![r"empty_sub\deep_empty".to_string()]);
+        assert_eq!(tree.files[0].rel_dir, "");
+        assert_eq!(tree.files[0].file_name, "root.txt");
+        assert_eq!(tree.files[1].rel_dir, "sub_a");
+        assert_eq!(tree.files[1].file_name, "inner.bin");
+
+        let purely_empty = tmp.join("all_empty");
+        std::fs::create_dir_all(&purely_empty).unwrap();
+        let empty_tree = scan_local_dir_tree(&purely_empty).unwrap();
+        assert!(empty_tree.files.is_empty());
+        assert_eq!(empty_tree.empty_dirs, vec![String::new()]);
+
+        assert!(scan_local_dir_tree(Path::new(r"C:\")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn create_remote_dir_over_noise() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_mkdir_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("new_dir").join("nested");
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+
+        send_create_remote_dir(&mut r, &mut w, &target.to_string_lossy(), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(target.is_dir());
+
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_upload_preserves_tree_and_empty_dirs_over_noise() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_ul_dir_{}", Uuid::new_v4()));
+        let src_bundle = tmp.join("src").join("project_x");
+        let dst_parent = tmp.join("dst");
+        std::fs::create_dir_all(src_bundle.join("docs").join("pics")).unwrap();
+        std::fs::create_dir_all(src_bundle.join("empty_folder")).unwrap();
+        std::fs::create_dir_all(&dst_parent).unwrap();
+
+        let p1 = b"readme content".to_vec();
+        let p2: Vec<u8> = (0..(310 * 1024)).map(|i| ((i * 19) % 247) as u8).collect();
+        std::fs::write(src_bundle.join("README.md"), &p1).unwrap();
+        std::fs::write(src_bundle.join("docs").join("pics").join("img.raw"), &p2).unwrap();
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tid = Uuid::new_v4();
+        let res = run_upload_dir_over_stream(
+            &mut r,
+            &mut w,
+            tid,
+            &src_bundle,
+            &dst_parent.to_string_lossy(),
+            "test-relay",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.state, TransferState::Done);
+        assert!(res.is_dir);
+        assert!(res.sha256_verified);
+        assert_eq!(res.total_files, 2);
+        assert_eq!(res.completed_files, 2);
+        assert_eq!(res.failed_files, 0);
+
+        let remote_root = dst_parent.join("project_x");
+        assert!(remote_root.join("empty_folder").is_dir());
+        assert_eq!(std::fs::read(remote_root.join("README.md")).unwrap(), p1);
+        assert_eq!(
+            std::fs::read(remote_root.join("docs").join("pics").join("img.raw")).unwrap(),
+            p2
+        );
+
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_download_preserves_tree_and_empty_dirs_over_noise() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_dl_dir_{}", Uuid::new_v4()));
+        let remote_bundle = tmp.join("remote").join("asset_pack");
+        let local_dst = tmp.join("local");
+        std::fs::create_dir_all(remote_bundle.join("sub").join("nested")).unwrap();
+        std::fs::create_dir_all(remote_bundle.join("empty_sub")).unwrap();
+        std::fs::create_dir_all(&local_dst).unwrap();
+
+        let f1 = b"top level data".to_vec();
+        let f2: Vec<u8> = (0..(290 * 1024)).map(|i| ((i * 23) % 239) as u8).collect();
+        std::fs::write(remote_bundle.join("index.txt"), &f1).unwrap();
+        std::fs::write(remote_bundle.join("sub").join("nested").join("blob.bin"), &f2).unwrap();
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tid = Uuid::new_v4();
+        let res = run_download_dir_over_stream(
+            &mut r,
+            &mut w,
+            tid,
+            &remote_bundle.to_string_lossy(),
+            &local_dst,
+            "test-relay",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.state, TransferState::Done);
+        assert!(res.is_dir);
+        assert!(res.sha256_verified);
+        assert_eq!(res.total_files, 2);
+        assert_eq!(res.completed_files, 2);
+        assert_eq!(res.failed_files, 0);
+
+        let dl_root = local_dst.join("asset_pack");
+        assert!(dl_root.join("empty_sub").is_dir());
+        assert_eq!(std::fs::read(dl_root.join("index.txt")).unwrap(), f1);
+        assert_eq!(
+            std::fs::read(dl_root.join("sub").join("nested").join("blob.bin")).unwrap(),
+            f2
+        );
+
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_upload_legacy_peer_create_dir_timeout_preserves_files_and_flags_tainted() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_ul_legacy_{}", Uuid::new_v4()));
+        let src_bundle = tmp.join("src").join("mixed_dir");
+        let dst_parent = tmp.join("dst");
+        std::fs::create_dir_all(src_bundle.join("empty_only")).unwrap();
+        std::fs::create_dir_all(&dst_parent).unwrap();
+        std::fs::write(src_bundle.join("important.txt"), b"must-land-on-disk").unwrap();
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        // Legacy peer silently ignores CreateDirReq
+        let host_task = tokio::spawn(run_host_file_session_legacy(host_ns, true, false));
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cap = None;
+        let (res, stream_tainted) = run_upload_dir_with_caps(
+            &mut r,
+            &mut w,
+            &mut cap,
+            Uuid::new_v4(),
+            &src_bundle,
+            &dst_parent.to_string_lossy(),
+            "legacy-relay",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+
+        // Normal file MUST already be written cleanly before empty-dir timeout occurs.
+        assert_eq!(
+            std::fs::read(dst_parent.join("mixed_dir").join("important.txt")).unwrap(),
+            b"must-land-on-disk"
+        );
+        assert_eq!(res.completed_files, 1);
+        assert_eq!(res.failed_files, 1);
+        assert!(stream_tainted, "CreateDirReq timeout must taint the stream");
+        assert_eq!(cap, Some(false), "peer capability must be cached as unsupported");
+
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_download_legacy_peer_scan_timeout_reconnects_and_falls_back_to_bfs() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_dl_legacy_{}", Uuid::new_v4()));
+        let remote_bundle = tmp.join("remote").join("legacy_pack");
+        let local_dst = tmp.join("local");
+        std::fs::create_dir_all(remote_bundle.join("nested")).unwrap();
+        std::fs::create_dir_all(remote_bundle.join("empty_leaf")).unwrap();
+        std::fs::create_dir_all(&local_dst).unwrap();
+        std::fs::write(remote_bundle.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(remote_bundle.join("nested").join("b.bin"), b"bravo-data").unwrap();
+
+        let (v1, h1) = make_paired_noise_streams().await;
+        let h1_task = tokio::spawn(run_host_file_session_legacy(h1, true, true));
+        let (r1, w1, _) = v1.into_split();
+        let mut conn = Some((SafeFileReader::spawn(r1), w1));
+
+        let h2_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<Result<()>>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let h2_tasks_c = Arc::clone(&h2_tasks);
+        let reconn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reconn_c = Arc::clone(&reconn_count);
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut scan_cap = None;
+
+        // First tunnel times out on ScanDirTreeReq; closure supplies a brand-new legacy tunnel for BFS.
+        let (res, tainted) = run_download_dir_with_reconnect(
+            &mut conn,
+            || {
+                let reconn_inner = Arc::clone(&reconn_c);
+                let tasks_inner = Arc::clone(&h2_tasks_c);
+                async move {
+                    reconn_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (v2, h2) = make_paired_noise_streams().await;
+                    let handle = tokio::spawn(run_host_file_session_legacy(h2, true, true));
+                    tasks_inner.lock().unwrap().push(handle);
+                    let (r2, w2, _) = v2.into_split();
+                    Ok((SafeFileReader::spawn(r2), w2))
+                }
+            },
+            &mut scan_cap,
+            Uuid::new_v4(),
+            &remote_bundle.to_string_lossy(),
+            &local_dst,
+            "legacy-bfs",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reconn_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(scan_cap, Some(false));
+        assert!(!tainted);
+        assert_eq!(res.state, TransferState::Done);
+        assert_eq!(res.completed_files, 2);
+
+        let out_root = local_dst.join("legacy_pack");
+        assert!(out_root.join("empty_leaf").is_dir());
+        assert_eq!(std::fs::read(out_root.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(
+            std::fs::read(out_root.join("nested").join("b.bin")).unwrap(),
+            b"bravo-data"
+        );
+
+        drop(conn);
+        h1_task.abort();
+        for t in h2_tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_download_skips_windows_junction_over_noise() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_junction_{}", Uuid::new_v4()));
+        let remote_bundle = tmp.join("remote").join("docs_like");
+        let external_target = tmp.join("outside_secret");
+        let local_dst = tmp.join("local");
+        std::fs::create_dir_all(&remote_bundle).unwrap();
+        std::fs::create_dir_all(&external_target).unwrap();
+        std::fs::create_dir_all(&local_dst).unwrap();
+        std::fs::write(remote_bundle.join("normal.txt"), b"safe-doc").unwrap();
+        std::fs::write(external_target.join("should_not_copy.txt"), b"secret").unwrap();
+
+        #[cfg(windows)]
+        {
+            let junction_path = remote_bundle.join("My Pictures");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_path.to_string_lossy(),
+                    &external_target.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "mklink /J failed: {:?}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+
+        // Verify validate_new_folder_name catches invalid names.
+        assert!(validate_new_folder_name("  新建目录  ").unwrap() == "新建目录");
+        for bad in ["", "   ", ".", "..", "a/b", "a\\b", "C:drive", "bad*name", "q?mark"] {
+            assert!(validate_new_folder_name(bad).is_err(), "should reject {bad:?}");
+        }
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_download_dir_over_stream(
+            &mut r,
+            &mut w,
+            Uuid::new_v4(),
+            &remote_bundle.to_string_lossy(),
+            &local_dst,
+            "test-relay",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.state, TransferState::Done);
+        assert_eq!(res.completed_files, 1);
+        let dl_root = local_dst.join("docs_like");
+        assert_eq!(std::fs::read(dl_root.join("normal.txt")).unwrap(), b"safe-doc");
+        assert!(
+            !dl_root.join("My Pictures").exists(),
+            "NTFS junction must be skipped during folder tree download"
+        );
+
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn empty_folder_upload_and_download_over_noise() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_empty_dir_{}", Uuid::new_v4()));
+        let src_empty = tmp.join("src").join("blank_box");
+        let ul_parent = tmp.join("remote_parent");
+        let dl_parent = tmp.join("local_parent");
+        std::fs::create_dir_all(&src_empty).unwrap();
+        std::fs::create_dir_all(&ul_parent).unwrap();
+        std::fs::create_dir_all(&dl_parent).unwrap();
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let ul_res = run_upload_dir_over_stream(
+            &mut r,
+            &mut w,
+            Uuid::new_v4(),
+            &src_empty,
+            &ul_parent.to_string_lossy(),
+            "direct",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(ul_res.state, TransferState::Done);
+        assert_eq!(ul_res.total_files, 0);
+        assert!(ul_parent.join("blank_box").is_dir());
+
+        let dl_res = run_download_dir_over_stream(
+            &mut r,
+            &mut w,
+            Uuid::new_v4(),
+            &ul_parent.join("blank_box").to_string_lossy(),
+            &dl_parent,
+            "direct",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_res.state, TransferState::Done);
+        assert_eq!(dl_res.total_files, 0);
+        assert!(dl_parent.join("blank_box").is_dir());
+
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_transfer_cancel_and_late_cancel_preserves_done() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_cancel_dir_{}", Uuid::new_v4()));
+        let src_bundle = tmp.join("src").join("cancel_pack");
+        let dst_parent = tmp.join("dst");
+        std::fs::create_dir_all(&src_bundle).unwrap();
+        std::fs::create_dir_all(&dst_parent).unwrap();
+        std::fs::write(src_bundle.join("1.bin"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(src_bundle.join("2.bin"), vec![2u8; 64 * 1024]).unwrap();
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+
+        let records: Arc<Mutex<Vec<TransferRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let records_for_cb = Arc::clone(&records);
+        let tid = Uuid::new_v4();
+        let repaint = move || {
+            let guard = records_for_cb.lock().unwrap();
+            if let Some(rec) = guard.iter().find(|r| r.transfer_id == tid) {
+                if rec.completed_files >= 1 {
+                    cancel_trigger.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        };
+
+        let mut cap = None;
+        let (res, _tainted) = run_upload_dir_with_caps(
+            &mut r,
+            &mut w,
+            &mut cap,
+            tid,
+            &src_bundle,
+            &dst_parent.to_string_lossy(),
+            "relay",
+            &records,
+            &cancel,
+            &repaint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.state, TransferState::Cancelled);
+        assert!(!dst_parent.join("cancel_pack").join("2.bin").exists());
+
+        // Verify late FileCommand::Cancel must NOT overwrite an already-Done record.
+        let done_id = Uuid::new_v4();
+        {
+            let mut guard = records.lock().unwrap();
+            guard.push(TransferRecord {
+                transfer_id: done_id,
+                file_name: "done.bin".into(),
+                local_path: "a".into(),
+                remote_path: "b".into(),
+                direction: TransferDirection::Upload,
+                is_dir: false,
+                total_files: 1,
+                completed_files: 1,
+                current_file: None,
+                failed_files: 0,
+                total_bytes: 100,
+                transferred_bytes: 100,
+                speed_mbps: 1.0,
+                via_label: "relay".into(),
+                resumed: false,
+                sha256_verified: true,
+                state: TransferState::Done,
+            });
+        }
+        assert!(!apply_cancel_command(&records, done_id));
+        let done_rec = records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.transfer_id == done_id)
+            .unwrap()
+            .clone();
+        assert_eq!(done_rec.state, TransferState::Done);
+
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     use std::sync::{Arc, Mutex};
