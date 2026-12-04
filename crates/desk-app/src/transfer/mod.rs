@@ -796,10 +796,14 @@ mod tests {
     use super::*;
     use crate::transfer::client_manager::{
         apply_cancel_command, run_download_dir_over_stream, run_download_dir_with_reconnect,
-        run_download_over_stream, run_upload_dir_over_stream, run_upload_dir_with_caps,
-        run_upload_over_stream, send_create_remote_dir, SafeFileReader,
+        run_download_over_stream, run_download_over_stream_with_meta_timeout,
+        run_upload_dir_over_stream, run_upload_dir_with_caps, run_upload_over_stream,
+        send_create_remote_dir, SafeFileReader,
     };
-    use crate::transfer::host_handler::{run_host_file_session, run_host_file_session_legacy};
+    use crate::transfer::host_handler::{
+        run_host_file_session, run_host_file_session_legacy,
+        stream_download_after_meta_with_reader_for_test,
+    };
     use protocol::auth::RootKeypair;
     use protocol::noise::NoiseStream;
     use std::sync::atomic::AtomicBool;
@@ -1654,6 +1658,374 @@ mod tests {
         drop(w);
         host_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn download_exclusive_locked_file_returns_error_without_hanging() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_dl_lock_{}", Uuid::new_v4()));
+        let remote_dir = tmp.join("remote");
+        let local_dir = tmp.join("local");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        std::fs::create_dir_all(&local_dir).unwrap();
+
+        let locked_file = remote_dir.join("locked.bin");
+        let locked_payload = b"locked-file-content-for-bug1-repro";
+        std::fs::write(&locked_file, locked_payload).unwrap();
+
+        let normal_file = remote_dir.join("normal_after_err.bin");
+        let normal_payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        std::fs::write(&normal_file, &normal_payload).unwrap();
+
+        #[cfg(windows)]
+        let _lock_guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_file)
+                .expect("open with share_mode(0) failed")
+        };
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tid = Uuid::new_v4();
+
+        let locked_path = locked_file.to_string_lossy().into_owned();
+        let timed = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_download_over_stream(
+                &mut r,
+                &mut w,
+                tid,
+                &locked_path,
+                &local_dir,
+                "test-relay",
+                &records,
+                &cancel,
+                &|| {},
+            ),
+        )
+        .await;
+        let res = timed.expect("下载被独占锁定的文件在 3 秒内超时挂起，未收到宿主的错误响应");
+        let err = res.expect_err("下载无法读取的文件应当返回 Err");
+        let err_text = err.to_string();
+        assert!(!err_text.is_empty(), "错误原因不应为空");
+
+        let failed_rec = records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|rec| rec.transfer_id == tid)
+            .cloned()
+            .expect("TransferRecord should exist");
+        assert!(
+            matches!(failed_rec.state, TransferState::Failed(ref msg) if !msg.is_empty()),
+            "expected Failed state, got {:?}",
+            failed_rec.state
+        );
+
+        let tid2 = Uuid::new_v4();
+        let ok_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_download_over_stream(
+                &mut r,
+                &mut w,
+                tid2,
+                &normal_file.to_string_lossy(),
+                &local_dir,
+                "test-relay",
+                &records,
+                &cancel,
+                &|| {},
+            ),
+        )
+        .await
+        .expect("后续正常文件下载超时")
+        .expect("后续正常文件下载失败");
+        assert_eq!(ok_res.state, TransferState::Done);
+        assert!(ok_res.sha256_verified);
+        assert_eq!(
+            std::fs::read(local_dir.join("normal_after_err.bin")).unwrap(),
+            normal_payload
+        );
+
+        #[cfg(windows)]
+        drop(_lock_guard);
+        drop(r);
+        drop(w);
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct FailingAfterFirstChunkReader {
+        first_chunk: Vec<u8>,
+        sent_first: bool,
+    }
+
+    impl tokio::io::AsyncRead for FailingAfterFirstChunkReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.sent_first {
+                self.sent_first = true;
+                let n = self.first_chunk.len().min(buf.remaining());
+                buf.put_slice(&self.first_chunk[..n]);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "simulated disk read error",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn download_midstream_read_error_notifies_client_and_keeps_channel_usable() {
+        use protocol::transfer::FileMsg;
+
+        let tmp = std::env::temp_dir().join(format!("fdesk_dl_midfail_{}", Uuid::new_v4()));
+        let local_dir = tmp.join("local");
+        std::fs::create_dir_all(&local_dir).unwrap();
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(async move {
+            let (mut h_reader, h_writer, _) = host_ns.into_split();
+            let h_writer = Arc::new(tokio::sync::Mutex::new(h_writer));
+
+            let raw = h_reader.recv_msg().await.unwrap();
+            let req: FileMsg = bincode::deserialize(&raw).unwrap();
+            let tid = match req {
+                FileMsg::DownloadReq { transfer_id, .. } => transfer_id,
+                other => panic!("expected DownloadReq, got {other:?}"),
+            };
+
+            let fake_reader = FailingAfterFirstChunkReader {
+                first_chunk: b"partial-valid-chunk".to_vec(),
+                sent_first: false,
+            };
+            let res = stream_download_after_meta_with_reader_for_test(
+                Arc::clone(&h_writer),
+                tid,
+                "midfail.bin".into(),
+                1024,
+                [7u8; 32],
+                0,
+                fake_reader,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            assert!(res.is_err(), "simulated read failure should return Err on host");
+
+            // Confirm the channel remains intact for subsequent commands.
+            let raw2 = h_reader.recv_msg().await.unwrap();
+            let req2: FileMsg = bincode::deserialize(&raw2).unwrap();
+            match req2 {
+                FileMsg::ListDirReq { path } => {
+                    let resp = FileMsg::ListDirResp {
+                        path,
+                        entries: Vec::new(),
+                        error: None,
+                    };
+                    let bytes = bincode::serialize(&resp).unwrap();
+                    h_writer.lock().await.send_msg(&bytes).await.unwrap();
+                }
+                other => panic!("expected ListDirReq after error, got {other:?}"),
+            }
+        });
+
+        let (r, mut w, _) = viewer_ns.into_split();
+        let mut r = SafeFileReader::spawn(r);
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tid = Uuid::new_v4();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_download_over_stream(
+                &mut r,
+                &mut w,
+                tid,
+                r"C:\fake\midfail.bin",
+                &local_dir,
+                "test-relay",
+                &records,
+                &cancel,
+                &|| {},
+            ),
+        )
+        .await
+        .expect("下载中途读失败不应超时挂起");
+
+        let err = res.expect_err("中途读失败应返回 Err");
+        assert!(
+            err.to_string().contains("simulated disk read error"),
+            "unexpected error message: {err}"
+        );
+
+        let rec = records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.transfer_id == tid)
+            .cloned()
+            .unwrap();
+        assert!(
+            matches!(rec.state, TransferState::Failed(ref m) if m.contains("simulated disk read error")),
+            "expected Failed state with midstream cause, got {:?}",
+            rec.state
+        );
+
+        // Verify next command on the same channel succeeds cleanly.
+        let list_req = FileMsg::ListDirReq {
+            path: r"C:\ok".into(),
+        };
+        w.send_msg(&bincode::serialize(&list_req).unwrap())
+            .await
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), r.recv())
+            .await
+            .expect("后续列目录响应超时")
+            .expect("后续列目录应成功");
+        assert!(matches!(resp, FileMsg::ListDirResp { path, error: None, .. } if path == r"C:\ok"));
+
+        drop(r);
+        drop(w);
+        host_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn download_waiting_for_meta_honors_cancel_and_timeout() {
+        use protocol::transfer::FileMsg;
+
+        // 场景 A：等待 DownloadMeta 期间用户点击取消，立即中断并收到 CancelTransfer
+        {
+            let tmp = std::env::temp_dir().join(format!("fdesk_dl_cancel_meta_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).unwrap();
+
+            let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+            let cancel_seen = Arc::new(AtomicBool::new(false));
+            let cancel_seen_c = Arc::clone(&cancel_seen);
+            let host_task = tokio::spawn(async move {
+                let (mut h_reader, _h_writer, _) = host_ns.into_split();
+                let raw1 = h_reader.recv_msg().await.unwrap();
+                let msg1: FileMsg = bincode::deserialize(&raw1).unwrap();
+                assert!(matches!(msg1, FileMsg::DownloadReq { .. }));
+                // Intentionally hold DownloadMeta, wait for CancelTransfer from client.
+                if let Ok(raw2) = h_reader.recv_msg().await {
+                    if let Ok(FileMsg::CancelTransfer { .. }) = bincode::deserialize(&raw2) {
+                        cancel_seen_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+
+            let (r, mut w, _) = viewer_ns.into_split();
+            let mut r = SafeFileReader::spawn(r);
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_c = Arc::clone(&cancel);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cancel_c.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+
+            let tid = Uuid::new_v4();
+            let rec = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_download_over_stream(
+                    &mut r,
+                    &mut w,
+                    tid,
+                    r"C:\fake\slow_meta.bin",
+                    &tmp,
+                    "test-relay",
+                    &records,
+                    &cancel,
+                    &|| {},
+                ),
+            )
+            .await
+            .expect("等待 DownloadMeta 期间取消超时")
+            .expect("取消应返回 Ok(TransferRecord)");
+            assert_eq!(rec.state, TransferState::Cancelled);
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                cancel_seen.load(std::sync::atomic::Ordering::SeqCst),
+                "host should receive CancelTransfer"
+            );
+
+            drop(r);
+            drop(w);
+            host_task.abort();
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 场景 B：等待 DownloadMeta 超时，在限定时间内退出并写明失败原因
+        {
+            let tmp = std::env::temp_dir().join(format!("fdesk_dl_timeout_meta_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).unwrap();
+
+            let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+            let host_task = tokio::spawn(async move {
+                let (mut h_reader, _h_writer, _) = host_ns.into_split();
+                let _ = h_reader.recv_msg().await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+
+            let (r, mut w, _) = viewer_ns.into_split();
+            let mut r = SafeFileReader::spawn(r);
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let tid = Uuid::new_v4();
+
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_download_over_stream_with_meta_timeout(
+                    &mut r,
+                    &mut w,
+                    tid,
+                    r"C:\fake\stalled_meta.bin",
+                    &tmp,
+                    "test-relay",
+                    &records,
+                    &cancel,
+                    Duration::from_millis(300),
+                    &|| {},
+                ),
+            )
+            .await
+            .expect("等待 DownloadMeta 超时测试本身不应挂起");
+
+            let err = res.expect_err("等待 DownloadMeta 超时应返回 Err");
+            assert!(err.to_string().contains("超时"), "unexpected error: {err}");
+
+            let rec = records
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.transfer_id == tid)
+                .cloned()
+                .unwrap();
+            assert!(
+                matches!(rec.state, TransferState::Failed(ref m) if m.contains("超时")),
+                "expected Failed state with timeout message, got {:?}",
+                rec.state
+            );
+
+            drop(r);
+            drop(w);
+            host_task.abort();
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 
     use std::sync::{Arc, Mutex};

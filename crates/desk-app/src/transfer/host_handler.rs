@@ -160,14 +160,22 @@ async fn run_host_file_session_with_legacy_flags<S: AsyncRead + AsyncWrite + Unp
                 let w_clone = Arc::clone(&writer);
                 let cancels_clone = Arc::clone(&active_cancels);
                 tokio::spawn(async move {
-                    let _ = stream_download_to_peer(
+                    let remote_path_buf = PathBuf::from(remote_path);
+                    if let Err(e) = stream_download_to_peer(
                         w_clone,
                         transfer_id,
-                        PathBuf::from(remote_path),
+                        remote_path_buf.clone(),
                         resume_offset,
                         cancel,
                     )
-                    .await;
+                    .await
+                    {
+                        tracing::warn!(
+                            "host download failed (transfer_id={}, path={}): {e}",
+                            transfer_id,
+                            remote_path_buf.display()
+                        );
+                    }
                     cancels_clone.lock().await.remove(&transfer_id);
                 });
             }
@@ -472,6 +480,115 @@ async fn handle_upload_complete(
     }
 }
 
+async fn send_download_meta_error<W: AsyncWrite + Unpin>(
+    writer: &Arc<Mutex<NoiseWriter<W>>>,
+    transfer_id: Uuid,
+    file_name: &str,
+    err_msg: String,
+) -> Result<()> {
+    send_file_msg(
+        writer,
+        &FileMsg::DownloadMeta {
+            transfer_id,
+            file_name: file_name.to_string(),
+            total_size: 0,
+            file_sha256: [0u8; 32],
+            resume_offset: 0,
+            error: Some(err_msg),
+        },
+    )
+    .await
+}
+
+async fn send_download_transfer_error<W: AsyncWrite + Unpin>(
+    writer: &Arc<Mutex<NoiseWriter<W>>>,
+    transfer_id: Uuid,
+    err_msg: String,
+) -> Result<()> {
+    send_file_msg(
+        writer,
+        &FileMsg::TransferResult {
+            transfer_id,
+            ok: false,
+            saved_path: String::new(),
+            error: Some(err_msg),
+        },
+    )
+    .await
+}
+
+async fn stream_download_body<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
+    writer: &Arc<Mutex<NoiseWriter<W>>>,
+    transfer_id: Uuid,
+    mut reader: R,
+    start_offset: u64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut offset = start_offset;
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+
+    while !cancel.load(Ordering::Relaxed) {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                let msg = format!("读取文件失败: {e}");
+                let _ = send_download_transfer_error(writer, transfer_id, msg.clone()).await;
+                anyhow::bail!("{msg}");
+            }
+        };
+        let chunk_data = buf[..n].to_vec();
+        let chunk_sha256 = compute_bytes_sha256(&chunk_data);
+        send_file_msg(
+            writer,
+            &FileMsg::FileChunk {
+                transfer_id,
+                offset,
+                chunk_sha256,
+                data: chunk_data,
+            },
+        )
+        .await?;
+        offset += n as u64;
+    }
+
+    if !cancel.load(Ordering::Relaxed) {
+        send_file_msg(writer, &FileMsg::DownloadComplete { transfer_id }).await?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_download_after_meta_with_reader_for_test<
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+>(
+    writer: Arc<Mutex<NoiseWriter<W>>>,
+    transfer_id: Uuid,
+    file_name: String,
+    total_size: u64,
+    file_sha256: [u8; 32],
+    resume_offset: u64,
+    reader: R,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
+    send_file_msg(
+        &writer,
+        &FileMsg::DownloadMeta {
+            transfer_id,
+            file_name,
+            total_size,
+            file_sha256,
+            resume_offset,
+            error: None,
+        },
+    )
+    .await?;
+    stream_download_body(&writer, transfer_id, reader, resume_offset, &cancel).await
+}
+
 async fn stream_download_to_peer<W: AsyncWrite + Unpin>(
     writer: Arc<Mutex<NoiseWriter<W>>>,
     transfer_id: Uuid,
@@ -487,40 +604,44 @@ async fn stream_download_to_peer<W: AsyncWrite + Unpin>(
     let meta = match tokio::fs::metadata(&remote_path).await {
         Ok(m) if m.is_file() => m,
         Ok(_) => {
-            let _ = send_file_msg(
-                &writer,
-                &FileMsg::DownloadMeta {
-                    transfer_id,
-                    file_name,
-                    total_size: 0,
-                    file_sha256: [0u8; 32],
-                    resume_offset: 0,
-                    error: Some("目标不是普通文件".into()),
-                },
-            )
-            .await;
-            return Ok(());
+            let msg = "目标不是普通文件".to_string();
+            let _ = send_download_meta_error(&writer, transfer_id, &file_name, msg.clone()).await;
+            anyhow::bail!("{msg}");
         }
         Err(e) => {
-            let _ = send_file_msg(
-                &writer,
-                &FileMsg::DownloadMeta {
-                    transfer_id,
-                    file_name,
-                    total_size: 0,
-                    file_sha256: [0u8; 32],
-                    resume_offset: 0,
-                    error: Some(format!("无法访问文件: {e}")),
-                },
-            )
-            .await;
-            return Ok(());
+            let msg = format!("无法访问文件: {e}");
+            let _ = send_download_meta_error(&writer, transfer_id, &file_name, msg.clone()).await;
+            anyhow::bail!("{msg}");
         }
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     let total_size = meta.len();
     let rp_clone = remote_path.clone();
-    let file_sha256 = tokio::task::spawn_blocking(move || compute_file_sha256(&rp_clone)).await??;
+    let file_sha256 =
+        match tokio::task::spawn_blocking(move || compute_file_sha256(&rp_clone)).await {
+            Ok(Ok(sha)) => sha,
+            Ok(Err(e)) => {
+                let msg = format!("读取文件校验失败: {e}");
+                let _ =
+                    send_download_meta_error(&writer, transfer_id, &file_name, msg.clone()).await;
+                anyhow::bail!("{msg}");
+            }
+            Err(e) => {
+                let msg = format!("计算文件校验任务异常: {e}");
+                let _ =
+                    send_download_meta_error(&writer, transfer_id, &file_name, msg.clone()).await;
+                anyhow::bail!("{msg}");
+            }
+        };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     let valid_offset = resume_offset.min(total_size);
 
     send_file_msg(
@@ -536,35 +657,19 @@ async fn stream_download_to_peer<W: AsyncWrite + Unpin>(
     )
     .await?;
 
-    let mut file = tokio::fs::File::open(&remote_path).await?;
-    file.seek(SeekFrom::Start(valid_offset)).await?;
-
-    let mut offset = valid_offset;
-    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-
-    while !cancel.load(Ordering::Relaxed) {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    let mut file = match tokio::fs::File::open(&remote_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("打开文件失败: {e}");
+            let _ = send_download_transfer_error(&writer, transfer_id, msg.clone()).await;
+            anyhow::bail!("{msg}");
         }
-        let chunk_data = buf[..n].to_vec();
-        let chunk_sha256 = compute_bytes_sha256(&chunk_data);
-        send_file_msg(
-            &writer,
-            &FileMsg::FileChunk {
-                transfer_id,
-                offset,
-                chunk_sha256,
-                data: chunk_data,
-            },
-        )
-        .await?;
-        offset += n as u64;
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(valid_offset)).await {
+        let msg = format!("定位文件偏移失败: {e}");
+        let _ = send_download_transfer_error(&writer, transfer_id, msg.clone()).await;
+        anyhow::bail!("{msg}");
     }
 
-    if !cancel.load(Ordering::Relaxed) {
-        send_file_msg(&writer, &FileMsg::DownloadComplete { transfer_id }).await?;
-    }
-
-    Ok(())
+    stream_download_body(&writer, transfer_id, file, valid_offset, &cancel).await
 }

@@ -987,6 +987,10 @@ where
     }
 }
 
+// 参照同文件 recv_with_timeout_and_cancel 3s 控制请求超时的模式；下载前置需计算远端文件 SHA-256，
+// 设 30s 以避免大文件校验误超时，等待期间每 100ms 响应取消标志。
+const DOWNLOAD_META_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn download_single_file_raw<W, FMeta, FProg>(
     reader: &mut SafeFileReader,
     writer: &mut NoiseWriter<W>,
@@ -994,6 +998,37 @@ async fn download_single_file_raw<W, FMeta, FProg>(
     remote_path: &str,
     local_dir: &Path,
     cancel: &Arc<AtomicBool>,
+    on_meta: FMeta,
+    on_progress: FProg,
+) -> Result<SingleTransferOutcome>
+where
+    W: AsyncWrite + Unpin,
+    FMeta: FnMut(u64, u64),
+    FProg: FnMut(u64, u64, u64),
+{
+    download_single_file_raw_with_timeout(
+        reader,
+        writer,
+        transfer_id,
+        remote_path,
+        local_dir,
+        cancel,
+        DOWNLOAD_META_TIMEOUT,
+        on_meta,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_single_file_raw_with_timeout<W, FMeta, FProg>(
+    reader: &mut SafeFileReader,
+    writer: &mut NoiseWriter<W>,
+    transfer_id: Uuid,
+    remote_path: &str,
+    local_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    meta_timeout: Duration,
     mut on_meta: FMeta,
     mut on_progress: FProg,
 ) -> Result<SingleTransferOutcome>
@@ -1024,19 +1059,45 @@ where
     };
     writer.send_msg(&bincode::serialize(&req)?).await?;
 
-    let meta_msg = reader.recv().await?;
+    let meta_msg = match recv_with_timeout_and_cancel(reader, meta_timeout, cancel).await? {
+        TimeoutRecv::Msg(msg) => msg,
+        TimeoutRecv::Cancelled => {
+            let _ = writer
+                .send_msg(&bincode::serialize(&FileMsg::CancelTransfer { transfer_id })?)
+                .await;
+            return Ok(SingleTransferOutcome::Cancelled);
+        }
+        TimeoutRecv::TimedOut => {
+            let _ = writer
+                .send_msg(&bincode::serialize(&FileMsg::CancelTransfer { transfer_id })?)
+                .await;
+            anyhow::bail!("等待远程文件信息超时");
+        }
+    };
     let (total_size, expected_sha256, valid_offset) = match meta_msg {
         FileMsg::DownloadMeta {
+            transfer_id: msg_tid,
             total_size,
             file_sha256,
             resume_offset,
             error,
             ..
         } => {
+            anyhow::ensure!(msg_tid == transfer_id, "DownloadMeta transfer_id 不匹配");
             if let Some(err) = error {
                 return Ok(SingleTransferOutcome::FileError(err));
             }
             (total_size, file_sha256, resume_offset)
+        }
+        FileMsg::TransferResult {
+            transfer_id: msg_tid,
+            ok: false,
+            error,
+            ..
+        } if msg_tid == transfer_id => {
+            return Ok(SingleTransferOutcome::FileError(
+                error.unwrap_or_else(|| "远程文件下载失败".into()),
+            ));
         }
         other => anyhow::bail!("expected DownloadMeta, got {other:?}"),
     };
@@ -1114,6 +1175,18 @@ where
             }
             FileMsg::DownloadComplete { .. } => {
                 break;
+            }
+            FileMsg::TransferResult {
+                transfer_id: msg_tid,
+                ok: false,
+                error,
+                ..
+            } if msg_tid == transfer_id => {
+                let _ = out_file.flush().await;
+                drop(out_file);
+                return Ok(SingleTransferOutcome::FileError(
+                    error.unwrap_or_else(|| "远程文件读取失败".into()),
+                ));
             }
             other => anyhow::bail!("unexpected download msg: {other:?}"),
         }
@@ -1266,6 +1339,63 @@ pub async fn run_download_over_stream<W: AsyncWrite + Unpin>(
     cancel: &Arc<AtomicBool>,
     repaint: &(dyn Fn() + Send + Sync),
 ) -> Result<TransferRecord> {
+    run_download_over_stream_with_meta_timeout_impl(
+        reader,
+        writer,
+        transfer_id,
+        remote_path,
+        local_dir,
+        via_label,
+        transfers,
+        cancel,
+        DOWNLOAD_META_TIMEOUT,
+        repaint,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_download_over_stream_with_meta_timeout<W: AsyncWrite + Unpin>(
+    reader: &mut SafeFileReader,
+    writer: &mut NoiseWriter<W>,
+    transfer_id: Uuid,
+    remote_path: &str,
+    local_dir: &Path,
+    via_label: &str,
+    transfers: &Arc<Mutex<Vec<TransferRecord>>>,
+    cancel: &Arc<AtomicBool>,
+    meta_timeout: Duration,
+    repaint: &(dyn Fn() + Send + Sync),
+) -> Result<TransferRecord> {
+    run_download_over_stream_with_meta_timeout_impl(
+        reader,
+        writer,
+        transfer_id,
+        remote_path,
+        local_dir,
+        via_label,
+        transfers,
+        cancel,
+        meta_timeout,
+        repaint,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_download_over_stream_with_meta_timeout_impl<W: AsyncWrite + Unpin>(
+    reader: &mut SafeFileReader,
+    writer: &mut NoiseWriter<W>,
+    transfer_id: Uuid,
+    remote_path: &str,
+    local_dir: &Path,
+    via_label: &str,
+    transfers: &Arc<Mutex<Vec<TransferRecord>>>,
+    cancel: &Arc<AtomicBool>,
+    meta_timeout: Duration,
+    repaint: &(dyn Fn() + Send + Sync),
+) -> Result<TransferRecord> {
     let remote_name = Path::new(remote_path)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1305,13 +1435,14 @@ pub async fn run_download_over_stream<W: AsyncWrite + Unpin>(
     let start_time = Instant::now();
     let mut last_ui_tick = Instant::now();
 
-    let outcome = download_single_file_raw(
+    let outcome = match download_single_file_raw_with_timeout(
         reader,
         writer,
         transfer_id,
         remote_path,
         local_dir,
         cancel,
+        meta_timeout,
         |total, actual_resume| {
             let mut guard = transfers.lock().unwrap();
             if let Some(r) = guard.iter_mut().find(|r| r.transfer_id == transfer_id) {
@@ -1333,7 +1464,15 @@ pub async fn run_download_over_stream<W: AsyncWrite + Unpin>(
             }
         },
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            update_record_state(transfers, transfer_id, TransferState::Failed(e.to_string()));
+            repaint();
+            return Err(e);
+        }
+    };
 
     match outcome {
         SingleTransferOutcome::Done {
@@ -1363,6 +1502,8 @@ pub async fn run_download_over_stream<W: AsyncWrite + Unpin>(
             Ok(get_record(transfers, transfer_id).unwrap())
         }
         SingleTransferOutcome::FileError(err) => {
+            update_record_state(transfers, transfer_id, TransferState::Failed(err.clone()));
+            repaint();
             anyhow::bail!("{err}");
         }
     }
