@@ -192,9 +192,52 @@ systemctl daemon-reload
 systemctl enable flashdesk-relay >/dev/null
 systemctl restart flashdesk-relay
 
+# ---- 放行端口：主机防火墙登记 ----
+# 是否存在主机防火墙以 `nft list ruleset` 为准：没装 ufw/firewalld ≠ 没有主机防火墙。
+PORT_OPENED=0
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
     echo "检测到 UFW 防火墙已启用，正在放行 TCP ${PORT}..."
     ufw allow "${PORT}/tcp" >/dev/null
+    PORT_OPENED=1
+fi
+
+NFT_RULESET=""
+if command -v nft >/dev/null 2>&1; then
+    NFT_RULESET="$(nft list ruleset 2>/dev/null || true)"
+fi
+
+if [[ "${PORT_OPENED}" -eq 0 ]] && [[ -n "${NFT_RULESET}" ]]; then
+    # 检测到手写 nftables 等规则：脚本不自动修改生产防火墙，也不自动判定"已放行"——
+    # output 链、docker 表或其它表里的 accept 并不能豁免 input 链尾的兜底 reject，
+    # 按全文 grep 判定会假通过，因此一律给出手动登记指引并明确报错。
+    cat <<EOF
+❌ 检测到主机 nftables 规则（nft list ruleset 非空），TCP ${PORT} 需手动登记！
+   没装 ufw 不等于没有主机防火墙。本脚本不会自动修改或核验 nftables 规则，请按以下步骤登记：
+   1) 查看 input 链与链尾兜底 reject 的 handle（常见为 table inet filter 的 input 链）:
+      sudo nft -a list ruleset
+   2) 在 reject 之前插入放行规则（必须带 handle；裸 add 会追加到 reject 之后永远匹配不到，
+      不带 handle 的 insert 会插到链首、绕过黑名单规则）:
+      sudo nft insert rule inet filter input handle <reject的handle> tcp dport ${PORT} accept
+      （table/chain 名以第 1 步实际输出为准）
+      插入后执行 sudo nft -a list chain inet filter input，确认新规则位于兜底 reject 之前、黑名单之后。
+   3) 持久化（运行时规则重启即丢）: 先 sudo cp -p /etc/nftables.conf /etc/nftables.conf.bak 备份，
+      再把 TCP ${PORT} 加进 /etc/nftables.conf 对应端口清单；
+      只用 sudo nft -c -f /etc/nftables.conf 校验，切勿用 nft -f 直接加载
+      （配置开头的 flush ruleset 会清掉 docker 经 iptables-nft 建的表，容器网络当场中断）。
+   4) 云厂商安全组同步放行 TCP ${PORT}（主机防火墙 + 安全组两层登记，缺一不可）。
+   5) 用白名单以外的出口（如手机关 Wi-Fi 走 4G/5G）验证外网可达。
+   服务本身已安装并启动（systemctl status flashdesk-relay 可查看）；登记结果以第 5 步实测连通为准。
+EOF
+    exit 1
+elif [[ "${PORT_OPENED}" -eq 0 ]]; then
+    echo "ℹ️ 未检测到生效的主机防火墙规则（ufw 未启用，nft 规则集为空或 nft 不可用）。"
+fi
+
+# 局限：共存警告只识别 inet 形态的手写表；自定义 ip/ip6 表不覆盖
+# （ufw 自身经 iptables-nft 占用 ip filter 等表名，按表名区分需解析 ufw-* 链名，复杂度较高）。
+if [[ "${PORT_OPENED}" -eq 1 ]] && grep -q "^table inet " <<<"${NFT_RULESET}"; then
+    echo "⚠️ UFW 已放行端口，但主机上还存在手写 nftables 规则（table inet ...）："
+    echo "   UFW 规则不影响其它表的兜底 reject，请用 sudo nft -a list ruleset 确认 TCP ${PORT} 在那些表里也被放行。"
 fi
 
 echo "[5/5] 校验服务运行状态..."
