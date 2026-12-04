@@ -179,15 +179,17 @@ D:\Rust\target-flashdesk\release\flashdesk-release.exe build-setup `
 ```
 
 ### 3. 一键打差量补丁、根私钥签名并推送到云服务器
-当发布新版本（例如 `0.1.1`）时，确保已将历史版本的 `flashdesk-core.exe` 保存在归档目录（`publish` 会自动归档）：
+当发布新版本（例如 `0.1.9`）时，在任意开发机上只需准备一份不入库的本地配置 `flashdesk-release.local.json`（复制仓库根目录的 `flashdesk-release.local.example.json` 填入本机 `root.key` 路径与中转节点地址 `host:port`）：
 ```powershell
+# 若本机未放过旧版 releases\history，publish 会先自动从云端中转服拉取当前线上最新版并验签解压作为差量基线；
+# 同时直接使用 root.key 在内存签发临时 10 分钟证书连中转服，不再强依赖桌面端 config.json。
 D:\Rust\target-flashdesk\release\flashdesk-release.exe publish `
   --core D:\Rust\target-flashdesk\release\flashdesk.exe `
-  --version 0.1.1 `
-  --min-base 1.0.0 `
-  --notes "新增：仅已吊销设备支持从列表删除" `
-  --history-dir .\releases\history `
-  --out-dir .\releases\0.1.1
+  --version 0.1.9 `
+  --notes "新增与修复说明" `
+  --out-dir .\releases\0.1.9
 ```
-- 命令会自动读取 `%USERPROFILE%\.flashdesk\config.json` 与 `root.key`，计算相对于 `.\releases\history\` 中最近 5 个版本的 `FLDP` 差量补丁，生成压缩全量包并签名后直推到你配置的中转服务器。
+- 本地配置选择顺序：`--release-config` > `FLASHDESK_RELEASE_CONFIG` > 当前目录 `./flashdesk-release.local.json`。
+- 字段覆盖顺序：命令行参数（`--root-key` / `--relay` / `--history-dir` / `--min-base` / `--config`） > 环境变量（`FLASHDESK_ROOT_KEY` / `FLASHDESK_RELAYS`） > 本地配置（`flashdesk-release.local.json`） > 默认值（回退读取 `%USERPROFILE%\.flashdesk\config.json` 与 `root.key`）。
+- 如需跳过自动拉取线上基线，可传 `--no-fetch-baseline`；默认会自动对比并缓存线上最新版到 `history_dir`，再计算相对于最近 5 个历史版本的 `FLDP` 差量补丁、生成压缩全量包并用 `root.key` 签名后直推到中转服务器。
 - 若某些节点未运行在最新 `flashdesk-relay` 上，可先按 [deploy/README.md](../deploy/README.md) 升级一次 Linux 中转二进制 `deploy\flashdesk-relay-linux-x86_64`（需确保配置中带有 `--state-dir /var/lib/flashdesk`，[deploy/deploy-relay.sh](../deploy/deploy-relay.sh) 已默认开启）。

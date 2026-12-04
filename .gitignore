@@ -9,3 +9,5 @@ relay.toml
 /deploy/flashdesk-relay-linux-x86_64
 /crates/desk-app/examples/
 /releases/
+flashdesk-release.local.json
+*.local.json

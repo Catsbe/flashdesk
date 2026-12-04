@@ -1,0 +1,8 @@
+{
+  "root_key": "C:\\Users\\<你的用户名>\\.flashdesk\\root.key",
+  "relays": [
+    "your-relay-host:9442"
+  ],
+  "history_dir": "releases/history",
+  "min_base": "1.0.0"
+}
