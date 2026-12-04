@@ -192,13 +192,91 @@ systemctl daemon-reload
 systemctl enable flashdesk-relay >/dev/null
 systemctl restart flashdesk-relay
 
+# ---- 放行端口：主机防火墙登记 ----
+# 是否存在主机防火墙以 `nft list ruleset` 为准：没装 ufw/firewalld ≠ 没有主机防火墙。
+# 本段只输出指引并设置 FIREWALL_MANUAL_NEEDED 标志，不提前退出；
+# [5/5] 服务校验照常执行，脚本末尾再按标志统一决定退出码。
+PORT_OPENED=0
+FIREWALL_MANUAL_NEEDED=0
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
     echo "检测到 UFW 防火墙已启用，正在放行 TCP ${PORT}..."
     ufw allow "${PORT}/tcp" >/dev/null
+    PORT_OPENED=1
+fi
+
+NFT_RULESET=""
+if command -v nft >/dev/null 2>&1; then
+    NFT_RULESET="$(nft list ruleset 2>/dev/null || true)"
+fi
+
+# 只在"确实存在会拦入站的规则"时才要求手动登记：挂在 input hook 上的链，
+# policy 为 drop，或链内有 reject/drop 规则。docker/nat 等表（FORWARD policy drop、
+# nat 链、docker 隔离链 drop）不属于入站拦截，避免把这类机器误判为部署失败。
+INPUT_BLOCKING=0
+if [[ "${PORT_OPENED}" -eq 0 ]] && [[ -n "${NFT_RULESET}" ]] && awk '
+    /^[ \t]*chain[ \t]/ { in_chain = 1; is_input = 0 }
+    /hook input/ { if (in_chain) is_input = 1 }
+    is_input && /policy drop/ { blocking = 1 }
+    is_input && /(^|[ \t;])(reject|drop)([ \t;]|$)/ { blocking = 1 }
+    /^[ \t]*}[ \t]*$/ { in_chain = 0; is_input = 0 }
+    END { exit (blocking ? 0 : 1) }
+' <<<"${NFT_RULESET}"; then
+    INPUT_BLOCKING=1
+fi
+
+if [[ "${PORT_OPENED}" -eq 0 ]]; then
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        # firewalld 统一管理 nftables 规则：手动 nft insert 会被其重载冲掉，必须走 firewall-cmd。
+        FIREWALL_MANUAL_NEEDED=1
+        cat <<EOF
+❌ firewalld 正在运行，TCP ${PORT} 需通过 firewall-cmd 登记（手动 nft insert 会被 firewalld 重载冲掉）：
+   1) 永久放行: sudo firewall-cmd --permanent --add-port=${PORT}/tcp
+   2) 重载生效: sudo firewall-cmd --reload
+   3) 确认登记: sudo firewall-cmd --list-ports 输出应包含 ${PORT}/tcp
+   4) 云厂商安全组同步放行 TCP ${PORT}（主机防火墙 + 安全组两层登记，缺一不可）。
+   5) 用白名单以外的出口（如手机关 Wi-Fi 走 4G/5G）验证外网可达。
+   服务状态以 [5/5] 的实测结果为准。
+EOF
+    elif [[ "${INPUT_BLOCKING}" -eq 1 ]]; then
+        # 脚本不自动修改生产防火墙，也不自动判定"已放行"：
+        # output 链、docker 表或其它表里的 accept 并不能豁免 input 链的拦截规则。
+        FIREWALL_MANUAL_NEEDED=1
+        cat <<EOF
+❌ 检测到主机 nftables 存在会拦截入站的规则（input hook 链 policy drop 或含 reject/drop），TCP ${PORT} 需手动登记！
+   没装 ufw 不等于没有主机防火墙。本脚本不会自动修改或核验 nftables 规则，请按以下步骤登记：
+   1) 查看 input 链与链尾兜底 reject 的 handle（常见为 table inet filter 的 input 链）:
+      sudo nft -a list ruleset
+   2) 在拦截规则之前插入放行规则（必须带 handle；裸 add 会追加到 reject 之后永远匹配不到，
+      不带 handle 的 insert 会插到链首、绕过黑名单规则）:
+      sudo nft insert rule inet filter input handle <reject的handle> tcp dport ${PORT} accept
+      （table/chain 名以第 1 步实际输出为准；若链为 policy drop 且无显式 reject，
+       accept 加在黑名单 drop 规则之前即可，policy 在链内所有规则之后才生效）
+      插入后执行 sudo nft -a list chain inet filter input，确认新规则位于拦截规则之前、黑名单之后。
+   3) 持久化（运行时规则重启即丢）: 先 sudo cp -p /etc/nftables.conf /etc/nftables.conf.bak 备份，
+      再把 TCP ${PORT} 加进 /etc/nftables.conf 对应端口清单；
+      只用 sudo nft -c -f /etc/nftables.conf 校验，切勿用 nft -f 直接加载
+      （配置开头的 flush ruleset 会清掉 docker 经 iptables-nft 建的表，容器网络当场中断）。
+   4) 云厂商安全组同步放行 TCP ${PORT}（主机防火墙 + 安全组两层登记，缺一不可）。
+   5) 用白名单以外的出口（如手机关 Wi-Fi 走 4G/5G）验证外网可达。
+   服务状态以 [5/5] 的实测结果为准。
+EOF
+    elif [[ -n "${NFT_RULESET}" ]]; then
+        echo "ℹ️ 检测到 nftables 规则（如 docker/nat 表），未发现会拦截入站的 input 链规则；请自行确认 TCP ${PORT} 入站可达。"
+    else
+        echo "ℹ️ 未检测到生效的主机防火墙规则（ufw 未启用，nft 规则集为空或 nft 不可用）。"
+    fi
+fi
+
+# 局限：共存警告只识别 inet 形态的手写表；自定义 ip/ip6 表不覆盖
+# （ufw 自身经 iptables-nft 占用 ip filter 等表名，按表名区分需解析 ufw-* 链名，复杂度较高）。
+if [[ "${PORT_OPENED}" -eq 1 ]] && grep -q "^table inet " <<<"${NFT_RULESET}"; then
+    echo "⚠️ UFW 已放行端口，但主机上还存在手写 nftables 规则（table inet ...）："
+    echo "   UFW 规则不影响其它表的兜底 reject，请用 sudo nft -a list ruleset 确认 TCP ${PORT} 在那些表里也被放行。"
 fi
 
 echo "[5/5] 校验服务运行状态..."
 sleep 1
+SERVICE_FAILED=0
 if systemctl is-active --quiet flashdesk-relay; then
     echo "✅ FlashDesk 中转服务端已成功运行！"
     echo "   - 监听地址: 0.0.0.0:${PORT}"
@@ -210,5 +288,14 @@ if systemctl is-active --quiet flashdesk-relay; then
 else
     echo "❌ 服务启动失败，最近日志如下:"
     journalctl -u flashdesk-relay -n 30 --no-pager || true
+    SERVICE_FAILED=1
+fi
+
+# 统一退出判定（不在防火墙段提前退出）：服务失败优先；其次防火墙需手动登记。
+if [[ "${SERVICE_FAILED}" -eq 1 ]]; then
+    exit 1
+fi
+if [[ "${FIREWALL_MANUAL_NEEDED}" -eq 1 ]]; then
+    echo "❌ 部署未完成：TCP ${PORT} 的主机防火墙登记需按上方指引手动完成，完成后用白名单以外出口实测连通。"
     exit 1
 fi
