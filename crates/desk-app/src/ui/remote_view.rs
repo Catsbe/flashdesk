@@ -95,6 +95,7 @@ pub struct RemoteViewState {
     toolbar_dragging: bool,
     toolbar_bg_drag_armed: bool,
     last_toolbar_rect: Rect,
+    last_notice_rect: Rect,
     show_stats: bool,
     bitrate_mbps: f32,
     target_fps: u32,
@@ -192,6 +193,7 @@ impl RemoteViewState {
             toolbar_dragging: false,
             toolbar_bg_drag_armed: false,
             last_toolbar_rect: Rect::NOTHING,
+            last_notice_rect: Rect::NOTHING,
             show_stats: false,
             bitrate_mbps: (initial_bitrate_kbps as f32 / 1000.0).clamp(1.0, 50.0),
             target_fps: initial_fps,
@@ -335,7 +337,13 @@ pub fn render_remote_view(
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(state.fullscreen));
     }
 
-    let hud = session.hud.lock().unwrap().clone();
+    let mut hud = {
+        let mut guard = session.hud.lock().unwrap();
+        if let Some(rem) = expire_status_notice(&mut guard, std::time::Instant::now()) {
+            ctx.request_repaint_after(rem);
+        }
+        guard.clone()
+    };
     let disconnect_reason = session.disconnected_reason.lock().unwrap().clone();
     let monitors = session.remote_monitors.lock().unwrap().clone();
     let mut active_mon = *session.active_monitor.lock().unwrap();
@@ -474,10 +482,14 @@ pub fn render_remote_view(
                 let pointer_in_toolbar = ctx
                     .input(|i| i.pointer.latest_pos())
                     .is_some_and(|p| state.last_toolbar_rect.contains(p));
+                let pointer_in_notice = ctx
+                    .input(|i| i.pointer.latest_pos())
+                    .is_some_and(|p| state.last_notice_rect.contains(p));
                 if alive
                     && !overlays_open
                     && !state.toolbar_dragging
                     && !pointer_in_toolbar
+                    && !pointer_in_notice
                     && ui.rect_contains_pointer(avail)
                 {
                     ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
@@ -586,6 +598,7 @@ pub fn render_remote_view(
 
     // Live stats (positioned directly under—or above, near bottom—the movable toolbar).
     if state.show_stats && !state.toolbar_collapsed {
+        state.last_notice_rect = Rect::NOTHING;
         let compact = screen.width() < 560.0 || screen.height() < 420.0;
         let hud_id = egui::Id::new("remote_hud");
         let prev_hud_size = ctx
@@ -598,30 +611,8 @@ pub fn render_remote_view(
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| hud_panel(ui, &hud, compact));
-    } else if let Some(notice) = &hud.status_notice {
-        let notice_id = egui::Id::new("remote_hud_notice");
-        let prev_notice_size = ctx
-            .memory(|m| m.area_rect(notice_id))
-            .map(|r| r.size())
-            .unwrap_or_else(|| vec2(260.0, 32.0));
-        let notice_pos = hud_pos_for_toolbar(toolbar_rect, prev_notice_size, screen);
-        egui::Area::new(notice_id)
-            .fixed_pos(notice_pos)
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(13, 16, 22, 220))
-                    .stroke(Stroke::new(1.0_f32, c::WARN.gamma_multiply(0.5)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(notice).size(12.5).color(c::WARN))
-                                .extend(),
-                        );
-                    });
-            });
+    } else {
+        let _ = render_status_notice_overlay(ctx, state, session, &mut hud, toolbar_rect, screen);
     }
 
     // M2 Dual-Pane File Transfer Manager Window
@@ -694,8 +685,13 @@ fn present_video(
     let pointer_in_toolbar = ctx
         .input(|i| i.pointer.latest_pos())
         .is_some_and(|p| state.last_toolbar_rect.contains(p));
-    let pointer_in_video =
-        (resp.hovered() || resp.dragged()) && !state.toolbar_dragging && !pointer_in_toolbar;
+    let pointer_in_notice = ctx
+        .input(|i| i.pointer.latest_pos())
+        .is_some_and(|p| state.last_notice_rect.contains(p));
+    let pointer_in_video = (resp.hovered() || resp.dragged())
+        && !state.toolbar_dragging
+        && !pointer_in_toolbar
+        && !pointer_in_notice;
     let overlays_open =
         state.show_vdd_window || (state.show_file_panel && ctx.embed_viewports());
     if pointer_in_video && !overlays_open && !state.toolbar_dragging {
@@ -1266,6 +1262,91 @@ fn tools_menu(ui: &mut egui::Ui, state: &mut RemoteViewState, session: &ViewerSe
         ToolsMenuAction::SendCombo(keys) => {
             send_remote_combo(state, session, keys);
         }
+    }
+}
+
+const STATUS_NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
+
+fn clear_status_notice(hud: &mut HudStats) {
+    hud.status_notice = None;
+    hud.status_notice_at = None;
+}
+
+fn expire_status_notice(
+    hud: &mut HudStats,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    if hud.status_notice.is_some() {
+        if let Some(at) = hud.status_notice_at {
+            let elapsed = now.saturating_duration_since(at);
+            if elapsed >= STATUS_NOTICE_TTL {
+                clear_status_notice(hud);
+                return None;
+            }
+            return Some(STATUS_NOTICE_TTL - elapsed);
+        }
+    }
+    None
+}
+
+fn render_status_notice_overlay(
+    ctx: &egui::Context,
+    state: &mut RemoteViewState,
+    session: &ViewerSessionHandle,
+    hud: &mut HudStats,
+    toolbar_rect: Rect,
+    screen: Rect,
+) -> Option<Rect> {
+    let Some(notice) = hud.status_notice.clone() else {
+        state.last_notice_rect = Rect::NOTHING;
+        return None;
+    };
+    let notice_id = egui::Id::new("remote_hud_notice");
+    let prev_notice_size = ctx
+        .memory(|m| m.area_rect(notice_id))
+        .map(|r| r.size())
+        .unwrap_or_else(|| vec2(280.0, 32.0));
+    let notice_pos = hud_pos_for_toolbar(toolbar_rect, prev_notice_size, screen);
+    let mut dismissed = false;
+    let mut close_rect = None;
+    let area_resp = egui::Area::new(notice_id)
+        .fixed_pos(notice_pos)
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(13, 16, 22, 220))
+                .stroke(Stroke::new(1.0_f32, c::WARN.gamma_multiply(0.5)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add(
+                            egui::Label::new(RichText::new(&notice).size(12.5).color(c::WARN))
+                                .extend(),
+                        );
+                        let close_btn = ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(14.0).color(c::TEXT_2))
+                                    .frame(false),
+                            )
+                            .on_hover_text("关闭提示");
+                        close_rect = Some(close_btn.rect);
+                        if close_btn.clicked() {
+                            dismissed = true;
+                        }
+                    });
+                });
+        });
+    if dismissed {
+        clear_status_notice(&mut session.hud.lock().unwrap());
+        clear_status_notice(hud);
+        state.last_notice_rect = Rect::NOTHING;
+        None
+    } else {
+        state.last_notice_rect = area_resp.response.rect;
+        close_rect
     }
 }
 
@@ -3350,12 +3431,7 @@ fn pointer_btn_bit(button: PointerButton) -> u8 {
     }
 }
 
-fn release_remote_inputs(state: &mut RemoteViewState, session: &ViewerSessionHandle) {
-    let mut lifted = Vec::new();
-    state.keys.release_all(&mut lifted);
-    for ev in lifted {
-        session.send(ViewerCommand::Input(ev));
-    }
+fn release_remote_mouse_buttons(buttons_down: &mut u8, out: &mut Vec<InputEvent>) {
     for (bit, btn) in [
         (1u8 << 0, MouseBtn::Left),
         (1u8 << 1, MouseBtn::Right),
@@ -3363,13 +3439,22 @@ fn release_remote_inputs(state: &mut RemoteViewState, session: &ViewerSessionHan
         (1u8 << 3, MouseBtn::X1),
         (1u8 << 4, MouseBtn::X2),
     ] {
-        if (state.remote_buttons_down & bit) != 0 {
-            state.remote_buttons_down &= !bit;
-            session.send(ViewerCommand::Input(InputEvent::MouseButton {
+        if (*buttons_down & bit) != 0 {
+            *buttons_down &= !bit;
+            out.push(InputEvent::MouseButton {
                 button: btn,
                 pressed: false,
-            }));
+            });
         }
+    }
+}
+
+fn release_remote_inputs(state: &mut RemoteViewState, session: &ViewerSessionHandle) {
+    let mut lifted = Vec::new();
+    state.keys.release_all(&mut lifted);
+    release_remote_mouse_buttons(&mut state.remote_buttons_down, &mut lifted);
+    for ev in lifted {
+        session.send(ViewerCommand::Input(ev));
     }
 }
 
@@ -3445,6 +3530,7 @@ fn forward_inputs(
         state
             .keys
             .sync_locks(window_focused, &lock_toggled, &mut events_to_send);
+        let mut accepted_pointer_press = false;
         for (idx, ev) in i.events.iter().enumerate() {
             match ev {
                 Event::PointerButton {
@@ -3458,7 +3544,9 @@ fn forward_inputs(
                         if pointer_in_video
                             && video_rect.contains(*pos)
                             && !state.last_toolbar_rect.contains(*pos)
+                            && !state.last_notice_rect.contains(*pos)
                         {
+                            accepted_pointer_press = true;
                             state.remote_buttons_down |= bit;
                             if video_rect.width() > 1.0 && video_rect.height() > 1.0 {
                                 let nx = ((pos.x - video_rect.min.x) / video_rect.width())
@@ -3499,6 +3587,20 @@ fn forward_inputs(
                         });
                     }
                 }
+                Event::WindowFocused(false) => {
+                    release_remote_mouse_buttons(&mut state.remote_buttons_down, &mut events_to_send);
+                    state.keys.on_event(
+                        ev,
+                        &i.events[idx + 1..],
+                        i.modifiers,
+                        &key_down,
+                        &lock_toggled,
+                        &mut events_to_send,
+                    );
+                    state
+                        .keys
+                        .sync_modifiers(Modifiers::NONE, &mut events_to_send);
+                }
                 _ => state.keys.on_event(
                     ev,
                     &i.events[idx + 1..],
@@ -3509,13 +3611,22 @@ fn forward_inputs(
                 ),
             }
         }
+        let end_mods = if window_focused {
+            i.modifiers
+        } else {
+            Modifiers::NONE
+        };
         state.keys.end_frame(
-            i.modifiers,
+            end_mods,
             window_focused,
             &held_now,
             special_keys,
             &mut events_to_send,
         );
+        if !window_focused && !accepted_pointer_press {
+            release_remote_mouse_buttons(&mut state.remote_buttons_down, &mut events_to_send);
+            state.keys.release_all(&mut events_to_send);
+        }
     });
 
     let mut emitted_sync = false;
@@ -6191,5 +6302,153 @@ mod tests {
             }
             other => panic!("unexpected FileCommand: {other:?}"),
         }
+    }
+
+    #[test]
+    fn external_blur_and_unfocused_frame_release_held_remote_mouse_buttons() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let video_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let (session, mut cmd_rx, _file_rx) = make_test_session(r"D:\remote");
+        let mut st = RemoteViewState::new(60, 4000, 0, None);
+
+        // 1. Hold left mouse button while focused, then lose focus to external UAC via WindowFocused(false).
+        st.remote_buttons_down = 1 << 0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: false,
+                events: vec![Event::WindowFocused(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                forward_inputs(ctx, &mut st, &session, video_rect, true, &[], &[]);
+            },
+        );
+        let mut released_left = false;
+        while let Ok(ViewerCommand::Input(ev)) = cmd_rx.try_recv() {
+            if matches!(
+                ev,
+                InputEvent::MouseButton {
+                    button: MouseBtn::Left,
+                    pressed: false
+                }
+            ) {
+                released_left = true;
+            }
+        }
+        assert!(released_left, "WindowFocused(false) must release held mouse button");
+        assert_eq!(st.remote_buttons_down, 0);
+
+        // 2. Unfocused frame without an explicit WindowFocused(false) event also releases held button.
+        st.remote_buttons_down = 1 << 1; // Right mouse button
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: false,
+                events: Vec::new(),
+                ..Default::default()
+            },
+            |ctx| {
+                forward_inputs(ctx, &mut st, &session, video_rect, false, &[], &[]);
+            },
+        );
+        let mut released_right = false;
+        while let Ok(ViewerCommand::Input(ev)) = cmd_rx.try_recv() {
+            if matches!(
+                ev,
+                InputEvent::MouseButton {
+                    button: MouseBtn::Right,
+                    pressed: false
+                }
+            ) {
+                released_right = true;
+            }
+        }
+        assert!(released_right, "unfocused frame must release held mouse button");
+        assert_eq!(st.remote_buttons_down, 0);
+    }
+
+    #[test]
+    fn status_notice_auto_expires_and_can_be_dismissed() {
+        let now = std::time::Instant::now();
+        let mut hud = HudStats {
+            status_notice: Some("测试提示".into()),
+            status_notice_at: Some(now),
+            ..Default::default()
+        };
+        // Before TTL expires, notice remains and reports remaining duration.
+        let rem = expire_status_notice(&mut hud, now + std::time::Duration::from_secs(3));
+        assert!(rem.is_some());
+        assert!(hud.status_notice.is_some());
+
+        // At/after TTL, notice expires automatically.
+        let rem_after = expire_status_notice(&mut hud, now + STATUS_NOTICE_TTL);
+        assert!(rem_after.is_none());
+        assert!(hud.status_notice.is_none());
+        assert!(hud.status_notice_at.is_none());
+
+        // Clicking the close button ("×") clears session HUD notice.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let toolbar_rect = Rect::from_min_size(pos2(240.0, 12.0), vec2(520.0, 38.0));
+        let (session, _cmd_rx, _file_rx) = make_test_session(r"D:\remote");
+        {
+            let mut g = session.hud.lock().unwrap();
+            g.status_notice = Some("可关闭的告警横幅".into());
+            g.status_notice_at = Some(std::time::Instant::now());
+        }
+        let mut st = RemoteViewState::new(60, 4000, 0, None);
+
+        // First two passes let the area stabilize its measured size and yield the close button rect.
+        let mut close_rect = None;
+        for _ in 0..2 {
+            let mut hud_snap = session.hud.lock().unwrap().clone();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    close_rect = render_status_notice_overlay(
+                        ctx,
+                        &mut st,
+                        &session,
+                        &mut hud_snap,
+                        toolbar_rect,
+                        screen,
+                    );
+                },
+            );
+        }
+        let close_pos = close_rect.expect("close button rect must exist").center();
+        assert!(st.last_notice_rect.contains(close_pos));
+
+        let mut snap = session.hud.lock().unwrap().clone();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: pointer_click(close_pos, Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_status_notice_overlay(
+                    ctx,
+                    &mut st,
+                    &session,
+                    &mut snap,
+                    toolbar_rect,
+                    screen,
+                );
+            },
+        );
+        let final_hud = session.hud.lock().unwrap();
+        assert!(
+            final_hud.status_notice.is_none(),
+            "clicking × button must dismiss status notice"
+        );
+        assert_eq!(st.last_notice_rect, Rect::NOTHING);
     }
 }

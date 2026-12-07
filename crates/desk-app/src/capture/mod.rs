@@ -74,6 +74,8 @@ const WORKER_REACQUIRE_RESPAWN_THRESHOLD: u32 = 2;
 const UNHEALTHY_RESPAWN_SETTLE: Duration = Duration::from_millis(80);
 /// Minimum interval between unhealthy-worker respawns so persistent failures cannot spin.
 const UNHEALTHY_RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
+/// Brief pause after stopping the old capture worker on desktop switch so DWM finishes transitioning.
+const DESKTOP_SWITCH_SETTLE: Duration = Duration::from_millis(50);
 
 fn should_respawn_unhealthy_worker(
     consecutive_reacquired: u32,
@@ -82,6 +84,46 @@ fn should_respawn_unhealthy_worker(
 ) -> bool {
     consecutive_reacquired >= WORKER_REACQUIRE_RESPAWN_THRESHOLD
         && backoff_until.is_none_or(|t| now >= t)
+}
+
+fn is_desktop_restart_blocked(
+    backoff: Option<&(Instant, String)>,
+    target_input: &str,
+    now: Instant,
+) -> bool {
+    backoff.is_some_and(|(until, failed)| now < *until && failed == target_input)
+}
+
+fn should_set_attach_backoff(
+    worker_desktop: Option<&str>,
+    latest_input: Option<&str>,
+    attach_ok: bool,
+) -> Option<String> {
+    match latest_input {
+        Some(latest) if worker_desktop == Some(latest) => None,
+        Some(latest) => Some(latest.to_string()),
+        None if attach_ok => None,
+        None => None,
+    }
+}
+
+fn record_capture_outcome(
+    consecutive_reacquired: &mut u32,
+    unhealthy_backoff: &mut Option<Instant>,
+    outcome: &CaptureOutcome,
+) {
+    match outcome {
+        CaptureOutcome::Frame(frame) => {
+            if frame.content_changed {
+                *consecutive_reacquired = 0;
+                *unhealthy_backoff = None;
+            }
+        }
+        CaptureOutcome::Reacquired => {
+            *consecutive_reacquired = consecutive_reacquired.saturating_add(1);
+        }
+        CaptureOutcome::Unchanged => {}
+    }
 }
 
 /// Real screen capture for agent mode, following the input desktop (`Default` <-> `Winlogon` on
@@ -98,8 +140,9 @@ pub struct DesktopBoundCapturer {
     monitor_index: u32,
     worker: Option<CaptureWorker>,
     next_desktop_check: Instant,
-    /// Set when a new worker could not attach to the input desktop: no restarts before then.
-    restart_backoff_until: Option<Instant>,
+    /// Set when a new worker could not attach to a specific input desktop: no restarts for that
+    /// same target desktop before the deadline, while switches to other desktops stay unblocked.
+    restart_backoff: Option<(Instant, String)>,
     /// Consecutive `Reacquired` results from the current worker with no delivered frame.
     consecutive_reacquired: u32,
     /// Cool-down after respawning an unhealthy worker on the same desktop.
@@ -114,6 +157,8 @@ struct CaptureWorker {
     /// Desktop the worker attached to before opening the capturer. Nothing on the worker thread
     /// switches desktops afterwards, so this stays the thread's real desktop.
     desktop: Option<String>,
+    /// Whether `sync_thread_to_input_desktop` succeeded at worker start-up.
+    attach_ok: bool,
     /// Start-up snapshot (frame size, GDI fallback). Not updated if the capturer later falls
     /// back to GDI or re-creates its duplication; only the session start reads them.
     dims: (u32, u32),
@@ -125,14 +170,18 @@ impl CaptureWorker {
         let (req_tx, req_rx) = sync_channel::<(u32, bool)>(1);
         let (resp_tx, resp_rx) = sync_channel::<Result<CaptureOutcome>>(1);
         let (ready_tx, ready_rx) =
-            sync_channel::<Result<(Option<String>, (u32, u32), bool)>>(1);
+            sync_channel::<Result<(Option<String>, bool, (u32, u32), bool)>>(1);
         let handle = std::thread::Builder::new()
             .name("flashdesk-capture-desk".into())
             .spawn(move || {
                 // Fresh thread, no D3D objects yet: attaching here is what keeps DXGI working.
-                if let Err(e) = crate::service::desktop::sync_thread_to_input_desktop() {
-                    tracing::warn!("capture worker cannot attach to the input desktop: {e:#}");
-                }
+                let attach_ok = match crate::service::desktop::sync_thread_to_input_desktop() {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!("capture worker cannot attach to the input desktop: {e:#}");
+                        false
+                    }
+                };
                 let desktop = crate::service::desktop::thread_desktop_name();
                 let mut cap = match ScreenCapturer::open(monitor_index, true) {
                     Ok(c) => c,
@@ -141,7 +190,12 @@ impl CaptureWorker {
                         return;
                     }
                 };
-                let _ = ready_tx.send(Ok((desktop, cap.dimensions(), cap.is_gdi_fallback())));
+                let _ = ready_tx.send(Ok((
+                    desktop,
+                    attach_ok,
+                    cap.dimensions(),
+                    cap.is_gdi_fallback(),
+                )));
                 while let Ok((timeout_ms, force)) = req_rx.recv() {
                     if resp_tx.send(cap.capture_next(timeout_ms, force)).is_err() {
                         break;
@@ -149,11 +203,12 @@ impl CaptureWorker {
                 }
             })?;
         match ready_rx.recv() {
-            Ok(Ok((desktop, dims, gdi))) => Ok(Self {
+            Ok(Ok((desktop, attach_ok, dims, gdi))) => Ok(Self {
                 req_tx,
                 resp_rx,
                 handle,
                 desktop,
+                attach_ok,
                 dims,
                 gdi,
             }),
@@ -198,7 +253,7 @@ impl DesktopBoundCapturer {
             monitor_index,
             worker: Some(worker),
             next_desktop_check: Instant::now() + DESKTOP_CHECK_INTERVAL,
-            restart_backoff_until: None,
+            restart_backoff: None,
             consecutive_reacquired: 0,
             unhealthy_respawn_backoff_until: None,
         })
@@ -208,14 +263,15 @@ impl DesktopBoundCapturer {
     /// Returns `Ok(true)` when the worker was replaced.
     fn follow_input_desktop(&mut self, now: Instant) -> Result<bool> {
         self.next_desktop_check = now + DESKTOP_CHECK_INTERVAL;
-        if self.restart_backoff_until.is_some_and(|t| now < t) {
-            return Ok(false);
-        }
         let Some(input) = crate::service::desktop::input_desktop_name() else {
             return Ok(false); // mid-switch: look again at the next check
         };
+        if is_desktop_restart_blocked(self.restart_backoff.as_ref(), &input, now) {
+            return Ok(false);
+        }
         let current = self.worker.as_ref().and_then(|w| w.desktop.clone());
         if current.as_deref() == Some(input.as_str()) {
+            self.restart_backoff = None;
             return Ok(false);
         }
         tracing::info!(
@@ -227,15 +283,21 @@ impl DesktopBoundCapturer {
         }
         self.consecutive_reacquired = 0;
         self.unhealthy_respawn_backoff_until = None;
+        std::thread::sleep(DESKTOP_SWITCH_SETTLE);
         let worker = CaptureWorker::spawn(self.monitor_index)?;
-        if worker.desktop.as_deref() == Some(input.as_str()) {
-            self.restart_backoff_until = None;
-        } else {
+        let latest_input = crate::service::desktop::input_desktop_name();
+        if let Some(failed_target) = should_set_attach_backoff(
+            worker.desktop.as_deref(),
+            latest_input.as_deref(),
+            worker.attach_ok,
+        ) {
             tracing::warn!(
-                "capture worker attached to '{}' instead of input desktop '{input}'; retrying in {DESKTOP_RETRY_BACKOFF:?}",
+                "capture worker attached to '{}' instead of input desktop '{failed_target}'; retrying in {DESKTOP_RETRY_BACKOFF:?}",
                 worker.desktop.as_deref().unwrap_or("?")
             );
-            self.restart_backoff_until = Some(now + DESKTOP_RETRY_BACKOFF);
+            self.restart_backoff = Some((Instant::now() + DESKTOP_RETRY_BACKOFF, failed_target));
+        } else {
+            self.restart_backoff = None;
         }
         self.worker = Some(worker);
         Ok(true)
@@ -260,6 +322,16 @@ impl DesktopBoundCapturer {
         std::thread::sleep(UNHEALTHY_RESPAWN_SETTLE);
         self.unhealthy_respawn_backoff_until = Some(Instant::now() + UNHEALTHY_RESPAWN_BACKOFF);
         let worker = CaptureWorker::spawn(self.monitor_index)?;
+        let latest_input = crate::service::desktop::input_desktop_name();
+        if should_set_attach_backoff(
+            worker.desktop.as_deref(),
+            latest_input.as_deref(),
+            worker.attach_ok,
+        )
+        .is_none()
+        {
+            self.restart_backoff = None;
+        }
         self.worker = Some(worker);
         Ok(())
     }
@@ -285,9 +357,11 @@ impl FrameSource for DesktopBoundCapturer {
         }
         if self.worker.is_none() {
             // A previous restart failed (desktop mid-switch); try again now.
+            std::thread::sleep(DESKTOP_SWITCH_SETTLE);
             let worker = CaptureWorker::spawn(self.monitor_index)?;
             self.worker = Some(worker);
             self.consecutive_reacquired = 0;
+            self.next_desktop_check = Instant::now() + DESKTOP_CHECK_INTERVAL;
             return Ok(CaptureOutcome::Reacquired);
         }
         let worker = self.worker.as_ref().expect("worker present");
@@ -302,17 +376,18 @@ impl FrameSource for DesktopBoundCapturer {
                     .map_err(|_| anyhow::anyhow!("capture worker exited"))?
             });
         match &res {
-            Ok(CaptureOutcome::Frame(_)) => {
-                self.consecutive_reacquired = 0;
-                self.unhealthy_respawn_backoff_until = None;
+            Ok(outcome) => {
+                record_capture_outcome(
+                    &mut self.consecutive_reacquired,
+                    &mut self.unhealthy_respawn_backoff_until,
+                    outcome,
+                );
+                if matches!(outcome, CaptureOutcome::Reacquired) {
+                    // Usually the duplication was lost to a desktop switch: follow it on the next
+                    // call instead of waiting for the periodic check.
+                    self.next_desktop_check = Instant::now();
+                }
             }
-            Ok(CaptureOutcome::Reacquired) => {
-                self.consecutive_reacquired = self.consecutive_reacquired.saturating_add(1);
-                // Usually the duplication was lost to a desktop switch: follow it on the next call
-                // instead of waiting for the periodic check.
-                self.next_desktop_check = Instant::now();
-            }
-            Ok(CaptureOutcome::Unchanged) => {}
             Err(_) => {
                 if self.worker.as_ref().is_some_and(|w| w.handle.is_finished()) {
                     self.worker = None;
@@ -368,5 +443,66 @@ mod tests {
             now,
             expired_backoff,
         ));
+    }
+
+    #[test]
+    fn toctou_desktop_switch_during_spawn_does_not_arm_backoff() {
+        // Worker intended for Winlogon actually booted after desktop already switched back to Default.
+        // Because latest_input matches worker.desktop, no backoff should be armed.
+        assert_eq!(
+            should_set_attach_backoff(Some("Default"), Some("Default"), true),
+            None
+        );
+        // If latest_input genuinely differs from worker.desktop, backoff targets latest_input.
+        assert_eq!(
+            should_set_attach_backoff(Some("Default"), Some("Winlogon"), true),
+            Some("Winlogon".to_string())
+        );
+        // Mid-switch (None) does not arm a phantom backoff.
+        assert_eq!(
+            should_set_attach_backoff(Some("Default"), None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_restart_backoff_only_blocks_same_target_desktop() {
+        let now = Instant::now();
+        let backoff = Some((now + Duration::from_secs(2), "Winlogon".to_string()));
+        assert!(is_desktop_restart_blocked(backoff.as_ref(), "Winlogon", now));
+        assert!(!is_desktop_restart_blocked(backoff.as_ref(), "Default", now));
+        assert!(!is_desktop_restart_blocked(
+            backoff.as_ref(),
+            "Winlogon",
+            now + Duration::from_secs(3)
+        ));
+    }
+
+    #[test]
+    fn stale_repeat_frame_does_not_reset_consecutive_reacquired() {
+        let mut reacquired = 2;
+        let mut backoff = Some(Instant::now() + Duration::from_secs(1));
+
+        let repeat = CaptureOutcome::Frame(crate::codec::RawFrame {
+            width: 2,
+            height: 2,
+            nv12: Vec::new(),
+            timestamp_us: 0,
+            content_changed: false,
+        });
+        record_capture_outcome(&mut reacquired, &mut backoff, &repeat);
+        assert_eq!(reacquired, 2);
+        assert!(backoff.is_some());
+
+        let fresh = CaptureOutcome::Frame(crate::codec::RawFrame {
+            width: 2,
+            height: 2,
+            nv12: Vec::new(),
+            timestamp_us: 1,
+            content_changed: true,
+        });
+        record_capture_outcome(&mut reacquired, &mut backoff, &fresh);
+        assert_eq!(reacquired, 0);
+        assert!(backoff.is_none());
     }
 }

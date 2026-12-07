@@ -1,4 +1,5 @@
 use protocol::session::{InputEvent, MonitorInfo, MouseBtn};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, SetThreadDesktop, HDESK};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -25,15 +26,198 @@ const XBUTTON2_DATA: u32 = 2;
 const VK_CAPITAL: u16 = 0x14;
 const VK_NUMLOCK: u16 = 0x90;
 const VK_SCROLL: u16 = 0x91;
+const SYNC_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetryPolicy {
+    max_attempts: usize,
+    delay: Duration,
+}
+
+fn retry_policy_for_event(event: &InputEvent, agent_mode: bool) -> RetryPolicy {
+    if !agent_mode {
+        return RetryPolicy {
+            max_attempts: 1,
+            delay: Duration::ZERO,
+        };
+    }
+    match event {
+        InputEvent::Key { pressed: false, .. }
+        | InputEvent::MouseButton { pressed: false, .. } => RetryPolicy {
+            max_attempts: 9,
+            delay: Duration::from_millis(25),
+        },
+        InputEvent::SyncLockKeys { .. } => RetryPolicy {
+            max_attempts: 7,
+            delay: Duration::from_millis(25),
+        },
+        InputEvent::Key { pressed: true, .. }
+        | InputEvent::MouseButton { pressed: true, .. } => RetryPolicy {
+            max_attempts: 4,
+            delay: Duration::from_millis(20),
+        },
+        InputEvent::MouseMove { .. }
+        | InputEvent::MouseWheel { .. }
+        | InputEvent::SendSas => RetryPolicy {
+            max_attempts: 1,
+            delay: Duration::ZERO,
+        },
+    }
+}
+
+/// Per-session host input state that tracks desktop switches and lock-key parity across
+/// `Default` <-> `Winlogon` transitions in SYSTEM `--agent` mode.
+pub struct HostInputState {
+    agent_mode: bool,
+    last_desired_locks: Option<(bool, bool, bool)>,
+    pending_lock_resync: bool,
+    last_sync_err_log: Option<Instant>,
+}
+
+impl HostInputState {
+    pub fn new(agent_mode: bool) -> Self {
+        Self {
+            agent_mode,
+            last_desired_locks: None,
+            pending_lock_resync: false,
+            last_sync_err_log: None,
+        }
+    }
+
+    pub fn inject(&mut self, event: &InputEvent, target_monitor: Option<&MonitorInfo>) -> bool {
+        self.inject_with(
+            event,
+            crate::service::desktop::sync_thread_to_input_desktop,
+            |ev| inject_event_once(ev, target_monitor),
+            apply_lock_keys_once,
+            std::thread::sleep,
+        )
+    }
+
+    fn inject_with<S, I, L, W>(
+        &mut self,
+        event: &InputEvent,
+        mut sync_desktop: S,
+        mut send_event: I,
+        mut apply_locks: L,
+        mut sleep_fn: W,
+    ) -> bool
+    where
+        S: FnMut() -> anyhow::Result<bool>,
+        I: FnMut(&InputEvent) -> bool,
+        L: FnMut((bool, bool, bool)) -> bool,
+        W: FnMut(Duration),
+    {
+        if let InputEvent::SyncLockKeys {
+            caps_lock,
+            num_lock,
+            scroll_lock,
+        } = event
+        {
+            self.last_desired_locks = Some((*caps_lock, *num_lock, *scroll_lock));
+        }
+        let policy = retry_policy_for_event(event, self.agent_mode);
+        for attempt in 0..policy.max_attempts {
+            if attempt > 0 && !policy.delay.is_zero() {
+                sleep_fn(policy.delay);
+            }
+            if self.agent_mode {
+                match sync_desktop() {
+                    Ok(true) => {
+                        if self.last_desired_locks.is_some()
+                            && !matches!(event, InputEvent::SyncLockKeys { .. })
+                        {
+                            self.pending_lock_resync = true;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        if attempt + 1 >= policy.max_attempts {
+                            if self
+                                .last_sync_err_log
+                                .is_none_or(|t| t.elapsed() >= SYNC_ERR_LOG_INTERVAL)
+                            {
+                                tracing::warn!(
+                                    "sync_thread_to_input_desktop failed for {event:?}: {e:#}"
+                                );
+                                self.last_sync_err_log = Some(Instant::now());
+                            }
+                            return false;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if self.pending_lock_resync && !matches!(event, InputEvent::SyncLockKeys { .. }) {
+                if let Some(desired) = self.last_desired_locks {
+                    if apply_locks(desired) {
+                        self.pending_lock_resync = false;
+                    }
+                } else {
+                    self.pending_lock_resync = false;
+                }
+            }
+            if send_event(event) {
+                if matches!(event, InputEvent::SyncLockKeys { .. }) {
+                    self.pending_lock_resync = false;
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
 
 /// Injects a remote input event onto the local Windows desktop.
 /// When `target_monitor` is `Some`, normalized `[0, 1]` coordinates map inside that monitor's
 /// physical rectangle; when `None` (composite all-monitors view), they map across the entire
 /// virtual desktop bounding box.
+#[cfg(test)]
 pub fn inject_input(event: &InputEvent, target_monitor: Option<&MonitorInfo>, agent_mode: bool) -> bool {
-    if agent_mode {
-        let _ = crate::service::desktop::sync_thread_to_input_desktop();
-    }
+    HostInputState::new(agent_mode).inject(event, target_monitor)
+}
+
+fn apply_lock_keys_once(desired: (bool, bool, bool)) -> bool {
+    let probe = probe_lock_states();
+    let mut flips_count = 0usize;
+    let mut sent = 0u32;
+    let mut expected = 0u32;
+    let mut last_err = 0u32;
+    let ok = sync_lock_keys_with(
+        desired,
+        || probe.states,
+        |inputs| {
+            flips_count = inputs.len() / 2;
+            expected = inputs.len() as u32;
+            sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+            if sent != expected {
+                last_err = unsafe { GetLastError().0 };
+            }
+            sent == expected
+        },
+    );
+    tracing::info!(
+        "host sync_lock_keys: desired=({},{},{}) cur=({},{},{}) gks=({},{},{}) kbd_ok={} set_desk_ok={} flips={} sent={}/{} err={}",
+        desired.0,
+        desired.1,
+        desired.2,
+        probe.states.0,
+        probe.states.1,
+        probe.states.2,
+        probe.gks_states.0,
+        probe.gks_states.1,
+        probe.gks_states.2,
+        probe.kbd_state_ok,
+        probe.set_desk_ok,
+        flips_count,
+        sent,
+        expected,
+        last_err,
+    );
+    ok
+}
+
+fn inject_event_once(event: &InputEvent, target_monitor: Option<&MonitorInfo>) -> bool {
     match event {
         InputEvent::MouseMove { norm_x, norm_y } => {
             let (vx, vy, vw, vh) = virtual_screen_rect();
@@ -113,46 +297,7 @@ pub fn inject_input(event: &InputEvent, target_monitor: Option<&MonitorInfo>, ag
             caps_lock,
             num_lock,
             scroll_lock,
-        } => {
-            let probe = probe_lock_states();
-            let desired = (*caps_lock, *num_lock, *scroll_lock);
-            let mut flips_count = 0usize;
-            let mut sent = 0u32;
-            let mut expected = 0u32;
-            let mut last_err = 0u32;
-            let ok = sync_lock_keys_with(
-                desired,
-                || probe.states,
-                |inputs| {
-                    flips_count = inputs.len() / 2;
-                    expected = inputs.len() as u32;
-                    sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-                    if sent != expected {
-                        last_err = unsafe { GetLastError().0 };
-                    }
-                    sent == expected
-                },
-            );
-            tracing::info!(
-                "host sync_lock_keys: desired=({},{},{}) cur=({},{},{}) gks=({},{},{}) kbd_ok={} set_desk_ok={} flips={} sent={}/{} err={}",
-                desired.0,
-                desired.1,
-                desired.2,
-                probe.states.0,
-                probe.states.1,
-                probe.states.2,
-                probe.gks_states.0,
-                probe.gks_states.1,
-                probe.gks_states.2,
-                probe.kbd_state_ok,
-                probe.set_desk_ok,
-                flips_count,
-                sent,
-                expected,
-                last_err,
-            );
-            ok
-        }
+        } => apply_lock_keys_once((*caps_lock, *num_lock, *scroll_lock)),
     }
 }
 
@@ -516,5 +661,167 @@ mod tests {
             None,
             false
         ));
+    }
+
+    #[test]
+    fn agent_mode_retries_keyup_and_mouseup_across_desktop_switch() {
+        let key_up = InputEvent::Key {
+            vk: 0x11,
+            scan_code: 0x1D,
+            extended: false,
+            pressed: false,
+        };
+        let mouse_up = InputEvent::MouseButton {
+            button: MouseBtn::Left,
+            pressed: false,
+        };
+        let mouse_move = InputEvent::MouseMove {
+            norm_x: 0.5,
+            norm_y: 0.5,
+        };
+
+        // KEYUP survives 2 sync_desktop failures + 1 SendInput == 0 before succeeding on attempt 4.
+        let mut state = HostInputState::new(true);
+        let mut sync_calls = 0usize;
+        let mut send_calls = 0usize;
+        let mut sleeps = Vec::new();
+        let ok = state.inject_with(
+            &key_up,
+            || {
+                sync_calls += 1;
+                if sync_calls <= 2 {
+                    anyhow::bail!("OpenInputDesktop mid-switch")
+                } else {
+                    Ok(false)
+                }
+            },
+            |_| {
+                send_calls += 1;
+                send_calls >= 2
+            },
+            |_| true,
+            |d| sleeps.push(d),
+        );
+        assert!(ok);
+        assert_eq!(sync_calls, 4);
+        assert_eq!(send_calls, 2);
+        assert_eq!(sleeps.len(), 3);
+
+        // MOUSEUP also retries across desktop switch.
+        let mut mouse_attempts = 0usize;
+        assert!(state.inject_with(
+            &mouse_up,
+            || Ok(false),
+            |_| {
+                mouse_attempts += 1;
+                mouse_attempts == 4
+            },
+            |_| true,
+            |_| {},
+        ));
+        assert_eq!(mouse_attempts, 4);
+
+        // MouseMove never retries; non-agent mode never retries.
+        let mut move_attempts = 0usize;
+        assert!(!state.inject_with(
+            &mouse_move,
+            || Ok(false),
+            |_| {
+                move_attempts += 1;
+                false
+            },
+            |_| true,
+            |_| {},
+        ));
+        assert_eq!(move_attempts, 1);
+
+        let mut non_agent = HostInputState::new(false);
+        let mut non_agent_attempts = 0usize;
+        assert!(!non_agent.inject_with(
+            &key_up,
+            || unreachable!("non-agent must not call sync_desktop"),
+            |_| {
+                non_agent_attempts += 1;
+                false
+            },
+            |_| true,
+            |_| {},
+        ));
+        assert_eq!(non_agent_attempts, 1);
+    }
+
+    #[test]
+    fn desktop_switch_resyncs_lock_keys_before_injecting_key_and_retries_if_needed() {
+        let mut state = HostInputState::new(true);
+        assert!(state.inject_with(
+            &InputEvent::SyncLockKeys {
+                caps_lock: true,
+                num_lock: true,
+                scroll_lock: false,
+            },
+            || Ok(false),
+            |_| true,
+            |_| true,
+            |_| {},
+        ));
+
+        let key_down = InputEvent::Key {
+            vk: 0x41,
+            scan_code: 0x1E,
+            extended: false,
+            pressed: true,
+        };
+        let order = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let mut apply_calls = 0usize;
+        // Desktop switched (Ok(true)), first apply_locks fails -> key still sent, pending remains.
+        assert!(state.inject_with(
+            &key_down,
+            || Ok(true),
+            |_| {
+                order.borrow_mut().push("send_key_1");
+                true
+            },
+            |desired| {
+                apply_calls += 1;
+                assert_eq!(desired, (true, true, false));
+                order.borrow_mut().push("apply_locks_fail");
+                false
+            },
+            |_| {},
+        ));
+        assert_eq!(&*order.borrow(), &["apply_locks_fail", "send_key_1"]);
+        assert_eq!(apply_calls, 1);
+
+        // Next event retries pending lock resync before sending the key and succeeds.
+        let order2 = std::cell::RefCell::new(Vec::<&'static str>::new());
+        assert!(state.inject_with(
+            &key_down,
+            || Ok(false),
+            |_| {
+                order2.borrow_mut().push("send_key_2");
+                true
+            },
+            |desired| {
+                assert_eq!(desired, (true, true, false));
+                order2.borrow_mut().push("apply_locks_ok");
+                true
+            },
+            |_| {},
+        ));
+        assert_eq!(&*order2.borrow(), &["apply_locks_ok", "send_key_2"]);
+
+        // Once synced, subsequent events do not re-apply locks unless desktop switches again.
+        let mut extra_apply = false;
+        assert!(state.inject_with(
+            &key_down,
+            || Ok(false),
+            |_| true,
+            |_| {
+                extra_apply = true;
+                true
+            },
+            |_| {},
+        ));
+        assert!(!extra_apply);
     }
 }

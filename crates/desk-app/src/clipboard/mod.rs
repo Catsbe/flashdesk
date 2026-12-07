@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -15,6 +15,65 @@ pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// Cap for the one-off push of text already on the clipboard when a session starts.
 pub const MAX_INITIAL_TEXT_BYTES: usize = 256 * 1024;
+
+const CLIPBOARD_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+];
+const CLIPBOARD_RETRY_WINDOW: Duration = Duration::from_secs(60);
+
+enum WriteLocalError {
+    Transient(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
+#[derive(Default)]
+struct ApplierQueue {
+    pending: Option<(u64, ClipboardData)>,
+    next_gen: u64,
+    closed: bool,
+}
+
+/// Single-thread latest-wins remote clipboard applier that survives UAC desktop lockouts.
+pub struct ClipboardApplier {
+    queue: Arc<(Mutex<ApplierQueue>, Condvar)>,
+    #[cfg(test)]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClipboardApplier {
+    pub fn enqueue(&self, data: ClipboardData) {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        q.next_gen = q.next_gen.wrapping_add(1);
+        let gen = q.next_gen;
+        q.pending = Some((gen, data));
+        cvar.notify_one();
+    }
+
+    #[cfg(test)]
+    fn join(mut self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().unwrap();
+            q.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ClipboardApplier {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        q.closed = true;
+        cvar.notify_all();
+    }
+}
 
 #[derive(Clone)]
 pub struct ClipboardSync {
@@ -110,65 +169,82 @@ impl ClipboardSync {
         self.record_if_new(&data).then_some(data)
     }
 
-    /// Writes remote clipboard data locally while preventing echo loops back to the peer.
-    pub fn apply_remote(&self, data: &ClipboardData) -> Result<()> {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let hash = Self::hash_data(data);
-        let prev_hash = {
-            let mut guard = self.last_hash.lock().unwrap();
-            if *guard == hash {
-                return Ok(());
-            }
-            std::mem::replace(&mut *guard, hash)
-        };
-
-        // Another program may hold the clipboard for a moment; this runs on its own thread.
-        let mut attempt = 0;
-        while let Err(e) = Self::write_local(data) {
-            let busy = matches!(
-                e.downcast_ref::<arboard::Error>(),
-                Some(arboard::Error::ClipboardOccupied)
-            );
-            if busy && attempt < 4 {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            // Not applied: forget the hash so the same content is not deduplicated away later.
-            let mut guard = self.last_hash.lock().unwrap();
-            if *guard == hash {
-                *guard = prev_hash;
-            }
-            return Err(e);
-        }
-
-        let seq = unsafe { GetClipboardSequenceNumber() };
-        self.last_seq.store(seq, Ordering::Relaxed);
-        let (kind, bytes) = Self::describe(data);
-        tracing::info!("clipboard: applied {kind} from peer ({bytes} bytes)");
-        Ok(())
+    pub fn spawn_applier(&self, stop: Arc<AtomicBool>) -> ClipboardApplier {
+        self.spawn_applier_with(
+            stop,
+            CLIPBOARD_RETRY_BACKOFFS,
+            CLIPBOARD_RETRY_WINDOW,
+            Self::write_local_classified,
+            || unsafe { GetClipboardSequenceNumber() },
+        )
     }
 
-    fn write_local(data: &ClipboardData) -> Result<()> {
-        let mut cb = Clipboard::new().context("failed to open Windows clipboard")?;
+    fn spawn_applier_with<W, S>(
+        &self,
+        stop: Arc<AtomicBool>,
+        backoffs: &'static [Duration],
+        retry_window: Duration,
+        write_fn: W,
+        on_applied_seq: S,
+    ) -> ClipboardApplier
+    where
+        W: FnMut(&ClipboardData) -> std::result::Result<(), WriteLocalError> + Send + 'static,
+        S: FnMut() -> u32 + Send + 'static,
+    {
+        let queue = Arc::new((Mutex::new(ApplierQueue::default()), Condvar::new()));
+        let sync = self.clone();
+        let q_worker = Arc::clone(&queue);
+        let handle = std::thread::Builder::new()
+            .name("flashdesk-clipboard-apply".into())
+            .spawn(move || {
+                run_applier_loop(
+                    sync,
+                    q_worker,
+                    stop,
+                    backoffs,
+                    retry_window,
+                    write_fn,
+                    on_applied_seq,
+                );
+            })
+            .ok();
+        #[cfg(not(test))]
+        let _ = handle;
+        ClipboardApplier {
+            queue,
+            #[cfg(test)]
+            handle,
+        }
+    }
+
+    fn write_local_classified(data: &ClipboardData) -> std::result::Result<(), WriteLocalError> {
         match data {
             ClipboardData::Text(text) => {
+                let mut cb = Clipboard::new()
+                    .context("failed to open Windows clipboard")
+                    .map_err(WriteLocalError::Transient)?;
                 cb.set_text(text.clone())
-                    .context("failed to set clipboard text")?;
+                    .context("failed to set clipboard text")
+                    .map_err(WriteLocalError::Transient)?;
             }
             ClipboardData::ImagePng(png_bytes) => {
                 if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-                    anyhow::bail!("remote clipboard image exceeds 8 MiB limit");
+                    return Err(WriteLocalError::Permanent(anyhow::anyhow!(
+                        "remote clipboard image exceeds 8 MiB limit"
+                    )));
                 }
-                let (w, h, rgba) = decode_png_to_rgba(png_bytes)?;
+                let (w, h, rgba) =
+                    decode_png_to_rgba(png_bytes).map_err(WriteLocalError::Permanent)?;
+                let mut cb = Clipboard::new()
+                    .context("failed to open Windows clipboard")
+                    .map_err(WriteLocalError::Transient)?;
                 cb.set_image(ImageData {
                     width: w as usize,
                     height: h as usize,
                     bytes: Cow::Owned(rgba),
                 })
-                .context("failed to set clipboard image")?;
+                .context("failed to set clipboard image")
+                .map_err(WriteLocalError::Transient)?;
             }
         }
         Ok(())
@@ -234,6 +310,143 @@ impl ClipboardSync {
                     }
                 }
             });
+    }
+}
+
+fn run_applier_loop<W, S>(
+    sync: ClipboardSync,
+    queue: Arc<(Mutex<ApplierQueue>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    backoffs: &[Duration],
+    retry_window: Duration,
+    mut write_fn: W,
+    mut on_applied_seq: S,
+) where
+    W: FnMut(&ClipboardData) -> std::result::Result<(), WriteLocalError>,
+    S: FnMut() -> u32,
+{
+    loop {
+        let (cur_gen, data) = {
+            let (lock, cvar) = &*queue;
+            let mut q = lock.lock().unwrap();
+            loop {
+                if stop.load(Ordering::Relaxed) || q.closed {
+                    return;
+                }
+                if let Some(item) = q.pending.take() {
+                    break item;
+                }
+                let (guard, _) = cvar.wait_timeout(q, Duration::from_millis(250)).unwrap();
+                q = guard;
+            }
+        };
+
+        if !sync.enabled.load(Ordering::Relaxed) {
+            continue;
+        }
+        let hash = ClipboardSync::hash_data(&data);
+        if *sync.last_hash.lock().unwrap() == hash {
+            continue;
+        }
+
+        let started = Instant::now();
+        let mut attempt = 0usize;
+        let mut logged_retry = false;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if !sync.enabled.load(Ordering::Relaxed) {
+                break;
+            }
+            {
+                let (lock, _) = &*queue;
+                let q = lock.lock().unwrap();
+                if q.closed {
+                    return;
+                }
+                if q.pending.as_ref().is_some_and(|(g, _)| *g != cur_gen) {
+                    break;
+                }
+            }
+
+            let prev_hash = {
+                let mut guard = sync.last_hash.lock().unwrap();
+                if *guard == hash {
+                    break;
+                }
+                std::mem::replace(&mut *guard, hash)
+            };
+
+            match write_fn(&data) {
+                Ok(()) => {
+                    let seq = on_applied_seq();
+                    sync.last_seq.store(seq, Ordering::Relaxed);
+                    let (kind, bytes) = ClipboardSync::describe(&data);
+                    tracing::info!("clipboard: applied {kind} from peer ({bytes} bytes)");
+                    break;
+                }
+                Err(WriteLocalError::Permanent(e)) => {
+                    let mut guard = sync.last_hash.lock().unwrap();
+                    if *guard == hash {
+                        *guard = prev_hash;
+                    }
+                    tracing::warn!("clipboard: permanent apply error: {e:#}");
+                    break;
+                }
+                Err(WriteLocalError::Transient(e)) => {
+                    let mut guard = sync.last_hash.lock().unwrap();
+                    if *guard == hash {
+                        *guard = prev_hash;
+                    }
+                    if started.elapsed() >= retry_window {
+                        tracing::warn!(
+                            "clipboard: dropped remote update after {:?} retries: {e:#}",
+                            retry_window
+                        );
+                        break;
+                    }
+                    if !logged_retry {
+                        logged_retry = true;
+                        tracing::info!(
+                            "clipboard: local clipboard busy/locked (e.g. UAC), retrying: {e:#}"
+                        );
+                    }
+                    let delay = backoffs
+                        .get(attempt)
+                        .or_else(|| backoffs.last())
+                        .copied()
+                        .unwrap_or(Duration::from_millis(100));
+                    attempt += 1;
+
+                    let (lock, cvar) = &*queue;
+                    let mut q = lock.lock().unwrap();
+                    let deadline = Instant::now() + delay;
+                    loop {
+                        if stop.load(Ordering::Relaxed) || q.closed {
+                            return;
+                        }
+                        if q.pending.as_ref().is_some_and(|(g, _)| *g != cur_gen) {
+                            break;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, timeout_res) = cvar
+                            .wait_timeout(q, deadline.saturating_duration_since(now))
+                            .unwrap();
+                        q = guard;
+                        if timeout_res.timed_out() {
+                            break;
+                        }
+                    }
+                    if q.pending.as_ref().is_some_and(|(g, _)| *g != cur_gen) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -345,5 +558,213 @@ mod tests {
         assert!(!sync.record_if_new(&msg));
         let msg2 = ClipboardData::Text("changed".into());
         assert!(sync.record_if_new(&msg2));
+    }
+
+    #[test]
+    fn applier_retries_transient_uac_failure_until_success() {
+        let sync = ClipboardSync::new(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_w = Arc::clone(&calls);
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_w = Arc::clone(&attempt);
+        let applied_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let applied_w = Arc::clone(&applied_done);
+        static TEST_BACKOFFS: &[Duration] = &[Duration::from_millis(15)];
+
+        let applier = sync.spawn_applier_with(
+            Arc::clone(&stop),
+            TEST_BACKOFFS,
+            Duration::from_secs(5),
+            move |data| {
+                let n = attempt_w.fetch_add(1, Ordering::SeqCst) + 1;
+                if let ClipboardData::Text(t) = data {
+                    calls_w.lock().unwrap().push(t.clone());
+                }
+                if n <= 5 {
+                    Err(WriteLocalError::Transient(anyhow::anyhow!(
+                        "UAC secure desktop active"
+                    )))
+                } else {
+                    let (lk, cv) = &*applied_w;
+                    *lk.lock().unwrap() = true;
+                    cv.notify_all();
+                    Ok(())
+                }
+            },
+            || 77,
+        );
+
+        applier.enqueue(ClipboardData::Text("uac-secret-paste".into()));
+        let (lk, cv) = &*applied_done;
+        let mut done = lk.lock().unwrap();
+        while !*done {
+            let (g, res) = cv.wait_timeout(done, Duration::from_secs(2)).unwrap();
+            done = g;
+            assert!(!res.timed_out(), "timed out waiting for retry recovery");
+        }
+        drop(done);
+
+        assert_eq!(attempt.load(Ordering::SeqCst), 6);
+        assert_eq!(calls.lock().unwrap().len(), 6);
+        applier.join();
+    }
+
+    #[test]
+    fn applier_latest_wins_no_stale_overwrite() {
+        let sync = ClipboardSync::new(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let written_w = Arc::clone(&written);
+        let a_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let a_entered_w = Arc::clone(&a_entered);
+        let release_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_a_w = Arc::clone(&release_a);
+        let b_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let b_done_w = Arc::clone(&b_done);
+        static TEST_BACKOFFS: &[Duration] = &[Duration::from_millis(50)];
+
+        let applier = sync.spawn_applier_with(
+            Arc::clone(&stop),
+            TEST_BACKOFFS,
+            Duration::from_secs(5),
+            move |data| match data {
+                ClipboardData::Text(t) if t == "A" => {
+                    {
+                        let (lk, cv) = &*a_entered_w;
+                        *lk.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    {
+                        let (lk, cv) = &*release_a_w;
+                        let mut g = lk.lock().unwrap();
+                        while !*g {
+                            g = cv.wait(g).unwrap();
+                        }
+                    }
+                    Err(WriteLocalError::Transient(anyhow::anyhow!("A blocked")))
+                }
+                ClipboardData::Text(t) => {
+                    written_w.lock().unwrap().push(t.clone());
+                    let (lk, cv) = &*b_done_w;
+                    *lk.lock().unwrap() = true;
+                    cv.notify_all();
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
+            || 1,
+        );
+
+        applier.enqueue(ClipboardData::Text("A".into()));
+        {
+            let (lk, cv) = &*a_entered;
+            let mut g = lk.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
+                g = ng;
+                assert!(!res.timed_out());
+            }
+        }
+        // Enqueue B while A is failing, then unblock A so A returns Transient.
+        applier.enqueue(ClipboardData::Text("B".into()));
+        {
+            let (lk, cv) = &*release_a;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        {
+            let (lk, cv) = &*b_done;
+            let mut g = lk.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
+                g = ng;
+                assert!(!res.timed_out());
+            }
+        }
+
+        assert_eq!(*written.lock().unwrap(), vec!["B".to_string()]);
+        applier.join();
+    }
+
+    #[test]
+    fn applier_does_not_retry_permanent_error() {
+        let sync = ClipboardSync::new(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_w = Arc::clone(&attempts);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_w = Arc::clone(&done);
+        static TEST_BACKOFFS: &[Duration] = &[Duration::from_millis(10)];
+
+        let applier = sync.spawn_applier_with(
+            Arc::clone(&stop),
+            TEST_BACKOFFS,
+            Duration::from_secs(5),
+            move |_| {
+                attempts_w.fetch_add(1, Ordering::SeqCst);
+                let (lk, cv) = &*done_w;
+                *lk.lock().unwrap() = true;
+                cv.notify_all();
+                Err(WriteLocalError::Permanent(anyhow::anyhow!("corrupt PNG")))
+            },
+            || 1,
+        );
+
+        applier.enqueue(ClipboardData::ImagePng(vec![1, 2, 3]));
+        let (lk, cv) = &*done;
+        let mut g = lk.lock().unwrap();
+        while !*g {
+            let (ng, res) = cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
+            g = ng;
+            assert!(!res.timed_out());
+        }
+        drop(g);
+        // Wait briefly to confirm no second attempt is scheduled.
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        applier.join();
+    }
+
+    #[test]
+    fn applier_exits_promptly_on_stop_or_drop() {
+        let sync = ClipboardSync::new(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let started_w = Arc::clone(&started);
+        static LONG_BACKOFFS: &[Duration] = &[Duration::from_secs(10)];
+
+        let mut applier = sync.spawn_applier_with(
+            Arc::clone(&stop),
+            LONG_BACKOFFS,
+            Duration::from_secs(60),
+            move |_| {
+                let (lk, cv) = &*started_w;
+                *lk.lock().unwrap() = true;
+                cv.notify_all();
+                Err(WriteLocalError::Transient(anyhow::anyhow!("busy")))
+            },
+            || 1,
+        );
+
+        applier.enqueue(ClipboardData::Text("waiting".into()));
+        {
+            let (lk, cv) = &*started;
+            let mut g = lk.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
+                g = ng;
+                assert!(!res.timed_out());
+            }
+        }
+        let handle = applier.handle.take().unwrap();
+        let t0 = Instant::now();
+        drop(applier);
+        handle.join().expect("worker panicked");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "applier worker took {:?} to exit after drop",
+            t0.elapsed()
+        );
     }
 }

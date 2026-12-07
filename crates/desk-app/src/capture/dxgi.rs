@@ -85,6 +85,11 @@ const MAX_CONSECUTIVE_DXGI_LOSSES: u32 = 4;
 /// Brief pause after dropping the old duplication so DWM finishes transitioning desktops before
 /// creating the replacement duplication.
 const REBUILD_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+/// Delays between transient DXGI init attempts in agent mode before falling back to GDI.
+const AGENT_DXGI_INIT_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(80),
+];
 
 /// Returns `true` when `AcquireNextFrame` succeeded without presenting a desktop image (e.g. a
 /// cursor-only update or an uninitialized surface on a fresh duplication).
@@ -109,6 +114,75 @@ fn on_duplication_loss(consecutive_losses: u32, is_invalid_call: bool) -> LossAc
         LossAction::Rebuild {
             settle: std::time::Duration::ZERO,
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RebuildFailureAction {
+    RetryLater,
+    GiveUp,
+}
+
+fn on_rebuild_failure(consecutive_losses: u32, desktop_moved_away: bool) -> RebuildFailureAction {
+    if desktop_moved_away || on_duplication_loss(consecutive_losses, false) != LossAction::GiveUp {
+        RebuildFailureAction::RetryLater
+    } else {
+        RebuildFailureAction::GiveUp
+    }
+}
+
+fn open_with_retries<T, E>(
+    delays: &[std::time::Duration],
+    mut should_abort: impl FnMut() -> bool,
+    mut open_fn: impl FnMut() -> std::result::Result<T, E>,
+    mut sleep_fn: impl FnMut(std::time::Duration),
+) -> std::result::Result<T, E> {
+    let mut last_err = match open_fn() {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    for &delay in delays {
+        if should_abort() {
+            return Err(last_err);
+        }
+        sleep_fn(delay);
+        if should_abort() {
+            return Err(last_err);
+        }
+        match open_fn() {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompositeDecision {
+    Reacquired,
+    Skip,
+    Repeat,
+    Seed,
+    Present,
+}
+
+fn decide_composite_outcome(
+    any_updated: bool,
+    any_reacquired: bool,
+    force_frame: bool,
+    have_picture: bool,
+    since_created: std::time::Duration,
+) -> CompositeDecision {
+    if any_reacquired {
+        return CompositeDecision::Reacquired;
+    }
+    if any_updated {
+        return CompositeDecision::Present;
+    }
+    match on_no_new_frame(force_frame, have_picture, since_created) {
+        NoNewFrame::Skip => CompositeDecision::Skip,
+        NoNewFrame::Repeat => CompositeDecision::Repeat,
+        NoNewFrame::Seed => CompositeDecision::Seed,
     }
 }
 
@@ -201,6 +275,7 @@ impl DxgiSingleCapturer {
                 self.last_bgra = vec![0; total];
             }
         }
+        self.has_first_frame = true;
     }
 
     pub fn even_dimensions(&self) -> (u32, u32) {
@@ -214,14 +289,13 @@ impl DxgiSingleCapturer {
     /// `capture::DesktopBoundCapturer` follows the input desktop with a fresh thread instead.
     fn rebuild(&mut self, settle: std::time::Duration) -> Result<()> {
         self.pipeline = None;
+        self.last_bgra.clear();
+        self.has_first_frame = false;
         if !settle.is_zero() {
             std::thread::sleep(settle);
         }
         let (width, height, device, context, duplication, staging) =
             init_duplication(self.target.adapter_idx, self.target.output_idx)?;
-        if (width, height) != (self.width, self.height) {
-            self.last_bgra.clear();
-        }
         self.width = width;
         self.height = height;
         self.pipeline = Some(DxgiPipeline {
@@ -230,16 +304,57 @@ impl DxgiSingleCapturer {
             duplication,
             staging,
         });
-        self.has_first_frame = false;
         self.dupl_created_at = Instant::now();
         Ok(())
+    }
+
+    fn report_loss_rate_limited(&mut self, err_bits: u32) {
+        if self
+            .last_lost_report
+            .is_none_or(|t| t.elapsed() >= LOST_REPORT_INTERVAL)
+        {
+            tracing::info!(
+                "DXGI duplication of {} lost ({:#010x}, {}x since last report, consecutive={}); re-creating it",
+                self.target.info.name,
+                err_bits,
+                self.lost_since_report,
+                self.consecutive_losses,
+            );
+            self.last_lost_report = Some(Instant::now());
+            self.lost_since_report = 0;
+        }
     }
 
     /// Captures latest BGRA frame into `self.last_bgra`.
     fn acquire_bgra(&mut self, timeout_ms: u32) -> Result<AcquireState> {
         if self.pipeline.is_none() {
-            self.rebuild(REBUILD_SETTLE_DELAY)?;
-            return Ok(AcquireState::Reacquired);
+            if self.agent_mode && crate::service::desktop::input_desktop_moved_away() {
+                return Ok(AcquireState::Reacquired);
+            }
+            match self.rebuild(REBUILD_SETTLE_DELAY) {
+                Ok(()) => return Ok(AcquireState::Reacquired),
+                Err(e) => {
+                    self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+                    self.lost_since_report += 1;
+                    let moved =
+                        self.agent_mode && crate::service::desktop::input_desktop_moved_away();
+                    if on_rebuild_failure(self.consecutive_losses, moved)
+                        == RebuildFailureAction::GiveUp
+                    {
+                        tracing::warn!(
+                            "DXGI rebuild of {} failed {}x in a row ({e:#}); falling back",
+                            self.target.info.name,
+                            self.consecutive_losses,
+                        );
+                        return Err(e.context(format!(
+                            "DXGI duplication rebuild failed {}x in a row",
+                            self.consecutive_losses
+                        )));
+                    }
+                    self.report_loss_rate_limited(0);
+                    return Ok(AcquireState::Reacquired);
+                }
+            }
         }
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -284,22 +399,28 @@ impl DxgiSingleCapturer {
                         )));
                     }
                     LossAction::Rebuild { settle } => {
-                        if self
-                            .last_lost_report
-                            .is_none_or(|t| t.elapsed() >= LOST_REPORT_INTERVAL)
-                        {
-                            tracing::info!(
-                                "DXGI duplication of {} lost ({:#010x}, {}x since last report, consecutive={}); re-creating it",
-                                self.target.info.name,
-                                e.code().0 as u32,
-                                self.lost_since_report,
-                                self.consecutive_losses,
-                            );
-                            self.last_lost_report = Some(Instant::now());
-                            self.lost_since_report = 0;
+                        self.report_loss_rate_limited(e.code().0 as u32);
+                        match self.rebuild(settle) {
+                            Ok(()) => return Ok(AcquireState::Reacquired),
+                            Err(rebuild_err) => {
+                                let moved = self.agent_mode
+                                    && crate::service::desktop::input_desktop_moved_away();
+                                if on_rebuild_failure(self.consecutive_losses, moved)
+                                    == RebuildFailureAction::GiveUp
+                                {
+                                    return Err(rebuild_err.context(format!(
+                                        "DXGI duplication rebuild failed {}x in a row",
+                                        self.consecutive_losses
+                                    )));
+                                }
+                                tracing::info!(
+                                    "DXGI rebuild of {} failed transiently (attempt {}): {rebuild_err:#}",
+                                    self.target.info.name,
+                                    self.consecutive_losses,
+                                );
+                                return Ok(AcquireState::Reacquired);
+                            }
                         }
-                        self.rebuild(settle)?;
-                        return Ok(AcquireState::Reacquired);
                     }
                 }
             }
@@ -352,7 +473,7 @@ impl DxgiSingleCapturer {
             AcquireState::Updated => true,
             AcquireState::Unchanged => match on_no_new_frame(
                 force_frame,
-                !self.last_bgra.is_empty(),
+                self.has_first_frame && !self.last_bgra.is_empty(),
                 self.dupl_created_at.elapsed(),
             ) {
                 NoNewFrame::Skip => return Ok(CaptureOutcome::Unchanged),
@@ -613,7 +734,18 @@ pub enum SingleCapturer {
 
 impl SingleCapturer {
     pub fn new(target: MonitorTarget, agent_mode: bool) -> Result<Self> {
-        match DxgiSingleCapturer::new(target.clone(), agent_mode) {
+        let delays: &[std::time::Duration] = if agent_mode {
+            AGENT_DXGI_INIT_RETRY_DELAYS
+        } else {
+            &[]
+        };
+        let dxgi_res = open_with_retries(
+            delays,
+            || agent_mode && crate::service::desktop::input_desktop_moved_away(),
+            || DxgiSingleCapturer::new(target.clone(), agent_mode),
+            std::thread::sleep,
+        );
+        match dxgi_res {
             Ok(dxgi) => Ok(Self::Dxgi(dxgi)),
             Err(dxgi_err) => {
                 tracing::warn!(
@@ -652,6 +784,19 @@ impl SingleCapturer {
         match self {
             SingleCapturer::Dxgi(d) => &d.last_bgra,
             SingleCapturer::Gdi(g) => &g.last_bgra,
+        }
+    }
+
+    fn has_picture(&self) -> bool {
+        match self {
+            SingleCapturer::Dxgi(d) => d.has_first_frame && !d.last_bgra.is_empty(),
+            SingleCapturer::Gdi(g) => g.has_first_frame && !g.last_bgra.is_empty(),
+        }
+    }
+
+    fn seed_first_frame(&mut self) {
+        if let SingleCapturer::Dxgi(d) = self {
+            d.seed_first_frame();
         }
     }
 
@@ -793,6 +938,7 @@ pub struct CompositeCapturer {
     scale: f32,
     canvas_bgra: Vec<u8>,
     start_time: Instant,
+    created_at: Instant,
 }
 
 impl CompositeCapturer {
@@ -818,6 +964,7 @@ impl CompositeCapturer {
         let canvas_w = (((virt_w * scale).round() as u32) & !1).max(2);
         let canvas_h = (((virt_h * scale).round() as u32) & !1).max(2);
 
+        let now = Instant::now();
         Ok(Self {
             capturers,
             virt_left: min_x,
@@ -826,7 +973,8 @@ impl CompositeCapturer {
             canvas_h,
             scale,
             canvas_bgra: vec![0u8; canvas_w as usize * canvas_h as usize * 4],
-            start_time: Instant::now(),
+            start_time: now,
+            created_at: now,
         })
     }
 
@@ -837,6 +985,8 @@ impl CompositeCapturer {
     pub fn capture_next(&mut self, timeout_ms: u32, force_frame: bool) -> Result<CaptureOutcome> {
         let mut any_updated = false;
         let mut any_reacquired = false;
+        let mut err_count = 0usize;
+        let mut last_err: Option<anyhow::Error> = None;
         for (idx, cap) in self.capturers.iter_mut().enumerate() {
             let wait = if idx == 0 { timeout_ms } else { 0 };
             match cap.acquire_bgra(wait) {
@@ -845,36 +995,57 @@ impl CompositeCapturer {
                 }
                 Ok(AcquireState::Reacquired) => {
                     any_reacquired = true;
-                    if !cap.last_bgra().is_empty() {
-                        any_updated = true;
-                    }
                 }
                 Ok(AcquireState::Unchanged) => {}
                 Err(e) => {
                     tracing::warn!("composite capture error on {}: {e:#}", cap.target().info.name);
+                    err_count += 1;
+                    last_err = Some(e);
                 }
             }
         }
 
-        if !any_updated && any_reacquired {
-            return Ok(CaptureOutcome::Reacquired);
+        if err_count == self.capturers.len() {
+            return Err(last_err.expect("at least one capturer"));
         }
-        if !any_updated && !force_frame {
-            return Ok(CaptureOutcome::Unchanged);
-        }
+
+        let have_picture = self.capturers.iter().any(|c| c.has_picture());
+        let content_changed = match decide_composite_outcome(
+            any_updated,
+            any_reacquired,
+            force_frame,
+            have_picture,
+            self.created_at.elapsed(),
+        ) {
+            CompositeDecision::Reacquired => return Ok(CaptureOutcome::Reacquired),
+            CompositeDecision::Skip => return Ok(CaptureOutcome::Unchanged),
+            CompositeDecision::Seed => {
+                for cap in &mut self.capturers {
+                    if !cap.has_picture() {
+                        cap.seed_first_frame();
+                    }
+                }
+                true
+            }
+            CompositeDecision::Repeat => false,
+            CompositeDecision::Present => true,
+        };
 
         self.canvas_bgra.fill(0);
         let cw = self.canvas_w as usize;
         let ch = self.canvas_h as usize;
 
         for cap in &self.capturers {
-            let bgra = cap.last_bgra();
-            if bgra.is_empty() {
+            if !cap.has_picture() {
                 continue;
             }
+            let bgra = cap.last_bgra();
             let (raw_w, raw_h) = cap.raw_dimensions();
             let mw = raw_w as usize;
             let mh = raw_h as usize;
+            if bgra.len() != mw * mh * 4 {
+                continue;
+            }
             let t = cap.target();
             let dst_x0 = ((t.info.left - self.virt_left) as f32 * self.scale)
                 .round()
@@ -910,7 +1081,7 @@ impl CompositeCapturer {
             height: self.canvas_h,
             nv12,
             timestamp_us: self.start_time.elapsed().as_micros() as u64,
-            content_changed: any_updated,
+            content_changed,
         }))
     }
 }
@@ -1062,6 +1233,92 @@ mod tests {
         assert!(
             cap.last_bgra.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]),
             "GDI snapshot of a live desktop should not be all black"
+        );
+    }
+
+    #[test]
+    fn open_with_retries_recovers_after_transient_errors_and_aborts_on_desktop_move() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let res = open_with_retries(
+            AGENT_DXGI_INIT_RETRY_DELAYS,
+            || false,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err("transient access denied")
+                } else {
+                    Ok("dxgi")
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(res, Ok("dxgi"));
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, AGENT_DXGI_INIT_RETRY_DELAYS);
+
+        // When the input desktop moved away while waiting, stop retrying immediately.
+        let mut abort_attempts = 0usize;
+        let mut abort_sleeps = 0usize;
+        let res = open_with_retries(
+            AGENT_DXGI_INIT_RETRY_DELAYS,
+            || true,
+            || {
+                abort_attempts += 1;
+                Err::<(), _>("moved away")
+            },
+            |_| abort_sleeps += 1,
+        );
+        assert_eq!(res, Err("moved away"));
+        assert_eq!(abort_attempts, 1);
+        assert_eq!(abort_sleeps, 0);
+    }
+
+    #[test]
+    fn on_rebuild_failure_respects_consecutive_losses_and_desktop_move() {
+        for losses in 1..=MAX_CONSECUTIVE_DXGI_LOSSES {
+            assert_eq!(
+                on_rebuild_failure(losses, false),
+                RebuildFailureAction::RetryLater
+            );
+        }
+        assert_eq!(
+            on_rebuild_failure(MAX_CONSECUTIVE_DXGI_LOSSES + 1, false),
+            RebuildFailureAction::GiveUp
+        );
+        assert_eq!(
+            on_rebuild_failure(MAX_CONSECUTIVE_DXGI_LOSSES + 1, true),
+            RebuildFailureAction::RetryLater
+        );
+    }
+
+    #[test]
+    fn composite_decision_never_swallows_reacquired_and_respects_first_frame_grace() {
+        let short = FIRST_FRAME_GRACE / 2;
+        let long = FIRST_FRAME_GRACE * 2;
+        assert_eq!(
+            decide_composite_outcome(true, true, true, true, long),
+            CompositeDecision::Reacquired
+        );
+        assert_eq!(
+            decide_composite_outcome(false, true, true, true, short),
+            CompositeDecision::Reacquired
+        );
+        assert_eq!(
+            decide_composite_outcome(false, false, true, false, short),
+            CompositeDecision::Skip
+        );
+        assert_eq!(
+            decide_composite_outcome(false, false, true, false, long),
+            CompositeDecision::Seed
+        );
+        assert_eq!(
+            decide_composite_outcome(false, false, true, true, short),
+            CompositeDecision::Repeat
+        );
+        assert_eq!(
+            decide_composite_outcome(true, false, false, true, short),
+            CompositeDecision::Present
         );
     }
 }

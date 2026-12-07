@@ -1,12 +1,12 @@
 use crate::capture::dxgi::CaptureOutcome;
 use crate::capture::monitors::enumerate_monitors;
-use crate::capture::{open_frame_source, FrameSourceFactory};
+use crate::capture::{open_frame_source, FrameSource, FrameSourceFactory};
 use crate::clipboard::ClipboardSync;
 use crate::codec::{
     create_encoder, fit_within, openh264_codec::OpenH264Encoder, scale_nv12, CodecCapabilities,
     RawFrame, VideoEncoder,
 };
-use crate::input::win_input::inject_input;
+use crate::input::win_input::HostInputState;
 use crate::net::connect_and_auth_relay;
 use crate::net::flow::FlowController;
 use crate::transfer::host_handler::run_host_file_session;
@@ -315,6 +315,7 @@ pub async fn run_host_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static
     // only sends later changes. The watcher is a plain thread: wait for queue space rather than
     // drop an update (its hash is already recorded, so a dropped one would never be resent).
     let clipboard_sync = ClipboardSync::new(true);
+    let clipboard_applier = clipboard_sync.spawn_applier(Arc::clone(&stop_flag));
     {
         let cb_ctrl_tx = ctrl_out_tx.clone();
         clipboard_sync.spawn_watcher(Arc::clone(&stop_flag), false, move |data| {
@@ -329,14 +330,13 @@ pub async fn run_host_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static
     let input_handle = std::thread::Builder::new()
         .name("flashdesk-host-input".into())
         .spawn(move || {
-            let mut uipi_warned = false;
+            let mut injector = HostInputState::new(agent_mode);
+            let mut failure_tracker = InputFailureTracker::new(agent_mode);
             while let Ok((ev, target_mon)) = input_rx.recv() {
-                if !inject_input(&ev, target_mon.as_ref(), agent_mode) && !uipi_warned {
-                    uipi_warned = true;
-                    tracing::warn!("SendInput returned 0 (possibly blocked by UIPI)");
-                    let _ = input_ctrl_tx.try_send(ControlMsg::Notice(
-                        "部分键鼠输入被目标系统拦截(UIPI)：当前会话可能运行在桌面接管模式，或目标窗口权限更高。请在被控端主页确认「运行模式」为系统服务运行中".into(),
-                    ));
+                let ok = injector.inject(&ev, target_mon.as_ref());
+                if let Some(msg) = failure_tracker.record_at(ok, Instant::now()) {
+                    tracing::warn!("input injection blocked repeatedly: {msg}");
+                    let _ = input_ctrl_tx.try_send(ControlMsg::Notice(msg.into()));
                 }
             }
         })?;
@@ -483,12 +483,7 @@ pub async fn run_host_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static
                 });
             }
             ControlMsg::Clipboard(data) => {
-                let sync = clipboard_sync.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = sync.apply_remote(&data) {
-                        tracing::warn!("apply remote clipboard failed: {e:#}");
-                    }
-                });
+                clipboard_applier.enqueue(data);
             }
             ControlMsg::OpenFileChannel {
                 transfer_session_id,
@@ -646,6 +641,81 @@ fn bitrate_differs(target_kbps: u32, cur_kbps: u32) -> bool {
     (t - c).abs() / c >= BITRATE_CHANGE_MIN_FRAC
 }
 
+const INPUT_WARN_COOLDOWN: Duration = Duration::from_secs(15);
+
+struct InputFailureTracker {
+    agent_mode: bool,
+    consecutive: u32,
+    first_failure_at: Option<Instant>,
+    last_warned_at: Option<Instant>,
+}
+
+impl InputFailureTracker {
+    fn new(agent_mode: bool) -> Self {
+        Self {
+            agent_mode,
+            consecutive: 0,
+            first_failure_at: None,
+            last_warned_at: None,
+        }
+    }
+
+    fn record_at(&mut self, ok: bool, now: Instant) -> Option<&'static str> {
+        if ok {
+            self.consecutive = 0;
+            self.first_failure_at = None;
+            return None;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        let first = *self.first_failure_at.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(first);
+        let (min_count, min_elapsed, msg) = if self.agent_mode {
+            (
+                5,
+                Duration::from_secs(1),
+                "键鼠输入暂时受阻：可能正在切换安全桌面或桌面句柄同步失败，请稍候重试",
+            )
+        } else {
+            (
+                3,
+                Duration::from_millis(250),
+                "部分键鼠输入被目标系统拦截(UIPI)：当前会话可能运行在桌面接管模式，或目标窗口权限更高。请在被控端主页确认「运行模式」为系统服务运行中",
+            )
+        };
+        if self.consecutive >= min_count
+            && elapsed >= min_elapsed
+            && self
+                .last_warned_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= INPUT_WARN_COOLDOWN)
+        {
+            self.last_warned_at = Some(now);
+            Some(msg)
+        } else {
+            None
+        }
+    }
+}
+
+fn reopen_frame_source<F>(
+    capturer: &mut Option<Box<dyn FrameSource>>,
+    monitor_index: u32,
+    settle: Duration,
+    open_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(u32) -> Result<Box<dyn FrameSource>>,
+{
+    // Always drop the old capturer *before* opening the replacement so two DXGI duplications
+    // of the same output never overlap.
+    *capturer = None;
+    if !settle.is_zero() {
+        std::thread::sleep(settle);
+    }
+    let new_cap = open_fn(monitor_index)?;
+    *capturer = Some(new_cap);
+    Ok(())
+}
+
 /// One captured frame handed from the capture stage to the encode stage.
 struct EncodeJob {
     raw: RawFrame,
@@ -690,20 +760,21 @@ fn run_capture_encode_loop(cl: CaptureLoop) {
     let mut cur_monitor = init.monitor_index;
     let mut cur_res_cap = init.res_cap;
 
-    let mut capturer = match open_frame_source(frame_source.as_ref(), cur_monitor, agent_mode) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ctrl_tx.try_send(ControlMsg::Notice(format!("抓屏初始化失败: {e:#}")));
-            stop.store(true, Ordering::Relaxed);
-            stop_notify.notify_waiters();
-            return;
-        }
-    };
-    if capturer.is_gdi_fallback() {
+    let mut capturer: Option<Box<dyn FrameSource>> =
+        match open_frame_source(frame_source.as_ref(), cur_monitor, agent_mode) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let _ = ctrl_tx.try_send(ControlMsg::Notice(format!("抓屏初始化失败: {e:#}")));
+                stop.store(true, Ordering::Relaxed);
+                stop_notify.notify_waiters();
+                return;
+            }
+        };
+    if capturer.as_ref().is_some_and(|c| c.is_gdi_fallback()) {
         let _ = ctrl_tx.try_send(ControlMsg::Notice("已自动切换至 GDI 兼容抓屏模式".into()));
     }
 
-    let (native_w, native_h) = capturer.dimensions();
+    let (native_w, native_h) = capturer.as_ref().expect("capturer present").dimensions();
     let (mut cur_w, mut cur_h) = fit_within(native_w, native_h, cur_res_cap.0, cur_res_cap.1);
     let shared = Arc::new(PipelineShared {
         need_keyframe: AtomicBool::new(false),
@@ -757,15 +828,30 @@ fn run_capture_encode_loop(cl: CaptureLoop) {
         let p = params.lock().unwrap().clone();
 
         if p.monitor_index != cur_monitor {
-            match open_frame_source(frame_source.as_ref(), p.monitor_index, agent_mode) {
-                Ok(new_cap) => {
-                    capturer = new_cap;
+            match reopen_frame_source(
+                &mut capturer,
+                p.monitor_index,
+                Duration::ZERO,
+                |idx| open_frame_source(frame_source.as_ref(), idx, agent_mode),
+            ) {
+                Ok(()) => {
                     cur_monitor = p.monitor_index;
                     need_keyframe = true;
                     prime_frames_left = prime_frames_left.max(4);
                 }
                 Err(e) => {
                     tracing::warn!("monitor switch failed: {e:#}");
+                    if let Err(reopen_err) = reopen_frame_source(
+                        &mut capturer,
+                        cur_monitor,
+                        Duration::from_millis(20),
+                        |idx| open_frame_source(frame_source.as_ref(), idx, agent_mode),
+                    ) {
+                        tracing::warn!("restore monitor {cur_monitor} failed: {reopen_err:#}");
+                    } else {
+                        need_keyframe = true;
+                        prime_frames_left = prime_frames_left.max(4);
+                    }
                 }
             }
         }
@@ -835,8 +921,24 @@ fn run_capture_encode_loop(cl: CaptureLoop) {
             req_kf || prime_frames_left > 0 || tail_frames_left > 0 || periodic_refresh;
         let wait_ms = (interval.as_millis() as u32).clamp(4, 30);
 
+        let Some(active_cap) = capturer.as_mut() else {
+            if let Err(e) = reopen_frame_source(
+                &mut capturer,
+                cur_monitor,
+                Duration::from_millis(50),
+                |idx| open_frame_source(frame_source.as_ref(), idx, agent_mode),
+            ) {
+                tracing::warn!("capture re-open failed: {e:#}");
+            } else {
+                need_keyframe = true;
+                prime_frames_left = prime_frames_left.max(4);
+            }
+            continue;
+        };
+
         let cap_t0 = Instant::now();
-        match capturer.capture_next(wait_ms, force_capture) {
+        let cap_outcome = active_cap.capture_next(wait_ms, force_capture);
+        match cap_outcome {
             Ok(CaptureOutcome::Frame(raw)) => {
                 let changed = raw.content_changed;
                 let raw = apply_resolution_cap(raw, cur_res_cap);
@@ -875,11 +977,14 @@ fn run_capture_encode_loop(cl: CaptureLoop) {
             }
             Err(e) => {
                 tracing::warn!("capture error: {e:#}");
-                std::thread::sleep(Duration::from_millis(50));
-                if let Ok(new_cap) =
-                    open_frame_source(frame_source.as_ref(), cur_monitor, agent_mode)
-                {
-                    capturer = new_cap;
+                if let Err(reopen_err) = reopen_frame_source(
+                    &mut capturer,
+                    cur_monitor,
+                    Duration::from_millis(50),
+                    |idx| open_frame_source(frame_source.as_ref(), idx, agent_mode),
+                ) {
+                    tracing::warn!("capture reopen failed: {reopen_err:#}");
+                } else {
                     need_keyframe = true;
                     prime_frames_left = prime_frames_left.max(4);
                 }
@@ -1056,6 +1161,98 @@ mod tests {
         assert!(!bitrate_differs(4050, 4000));
         assert!(bitrate_differs(4200, 4000));
         assert!(bitrate_differs(3000, 4000));
+    }
+
+    #[test]
+    fn reopen_frame_source_drops_old_before_opening_new() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountedSource(Arc<AtomicUsize>);
+        impl FrameSource for CountedSource {
+            fn dimensions(&self) -> (u32, u32) {
+                (640, 360)
+            }
+            fn capture_next(&mut self, _: u32, _: bool) -> Result<CaptureOutcome> {
+                Ok(CaptureOutcome::Unchanged)
+            }
+        }
+        impl Drop for CountedSource {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(1));
+        let mut capturer: Option<Box<dyn FrameSource>> =
+            Some(Box::new(CountedSource(Arc::clone(&active))));
+
+        reopen_frame_source(&mut capturer, 0, Duration::ZERO, |_| {
+            assert_eq!(
+                active.load(Ordering::SeqCst),
+                0,
+                "old capturer must be dropped before opening the replacement"
+            );
+            active.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountedSource(Arc::clone(&active))))
+        })
+        .unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        // Even when re-opening fails, old capturer remains dropped so no overlap occurs later.
+        let err = reopen_frame_source(&mut capturer, 0, Duration::ZERO, |_| {
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            anyhow::bail!("transient open failure")
+        });
+        assert!(err.is_err());
+        assert!(capturer.is_none());
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn input_failure_tracker_ignores_short_uac_glitch_in_agent_mode_and_warns_on_sustained_block() {
+        let t0 = Instant::now();
+        let mut agent = InputFailureTracker::new(true);
+
+        // Typical ~50-300ms UAC switch glitch with 10 failures must NOT warn.
+        for i in 0..10 {
+            assert_eq!(
+                agent.record_at(false, t0 + Duration::from_millis(i * 30)),
+                None
+            );
+        }
+        // Recovery resets counter cleanly.
+        assert_eq!(agent.record_at(true, t0 + Duration::from_millis(320)), None);
+
+        // Sustained >=1s and >=5 failures triggers agent-accurate notice (not misleading UIPI).
+        let t1 = t0 + Duration::from_secs(1);
+        for i in 0..4 {
+            assert_eq!(
+                agent.record_at(false, t1 + Duration::from_millis(i * 250)),
+                None
+            );
+        }
+        let msg = agent
+            .record_at(false, t1 + Duration::from_millis(1050))
+            .expect("sustained agent block must warn");
+        assert!(msg.contains("安全桌面") && !msg.contains("UIPI"));
+
+        // Cooldown prevents spamming immediately.
+        assert_eq!(
+            agent.record_at(false, t1 + Duration::from_secs(5)),
+            None
+        );
+
+        // Non-agent mode still emits UIPI notice after >=3 failures over >=250ms.
+        let mut non_agent = InputFailureTracker::new(false);
+        assert_eq!(non_agent.record_at(false, t0), None);
+        assert_eq!(
+            non_agent.record_at(false, t0 + Duration::from_millis(100)),
+            None
+        );
+        let uipi_msg = non_agent
+            .record_at(false, t0 + Duration::from_millis(260))
+            .expect("non-agent sustained block must warn UIPI");
+        assert!(uipi_msg.contains("UIPI"));
     }
 }
 

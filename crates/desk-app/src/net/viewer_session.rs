@@ -45,6 +45,7 @@ pub struct HudStats {
     pub relay_name: String,
     pub connecting: bool,
     pub status_notice: Option<String>,
+    pub status_notice_at: Option<Instant>,
     /// Mean viewer-side decode + colour conversion time per frame.
     pub decode_ms: f32,
     /// Host flow-control / ABR telemetry (absent with hosts that predate it).
@@ -464,6 +465,7 @@ async fn run_viewer_loop<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // "copy here, then connect and paste there" works. Plain watcher thread: wait for queue space
     // instead of dropping an update (its hash is recorded already, it would never be resent).
     let clipboard_sync = ClipboardSync::with_enabled_flag(Arc::clone(&handle.clipboard_enabled));
+    let clipboard_applier = clipboard_sync.spawn_applier(Arc::clone(&stop_flag));
     {
         let cb_tx = ctrl_out_tx.clone();
         clipboard_sync.spawn_watcher(Arc::clone(&stop_flag), true, move |data| {
@@ -745,16 +747,19 @@ async fn run_viewer_loop<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                                     repaint();
                                 }
                                 ControlMsg::Notice(txt) => {
-                                    handle.hud.lock().unwrap().status_notice = Some(txt);
+                                    let mut hud = handle.hud.lock().unwrap();
+                                    if txt.is_empty() {
+                                        hud.status_notice = None;
+                                        hud.status_notice_at = None;
+                                    } else {
+                                        hud.status_notice = Some(txt);
+                                        hud.status_notice_at = Some(Instant::now());
+                                    }
+                                    drop(hud);
                                     repaint();
                                 }
                                 ControlMsg::Clipboard(data) => {
-                                    let sync = clipboard_sync.clone();
-                                    std::thread::spawn(move || {
-                                        if let Err(e) = sync.apply_remote(&data) {
-                                            tracing::warn!("apply remote clipboard failed: {e:#}");
-                                        }
-                                    });
+                                    clipboard_applier.enqueue(data);
                                 }
                                 ControlMsg::VddStatus(info) => {
                                     *handle.vdd_info.lock().unwrap() = Some(info);
