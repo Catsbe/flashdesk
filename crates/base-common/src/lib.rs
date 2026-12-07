@@ -109,6 +109,7 @@ impl AgentStatus {
 pub enum UpdateIpcAction {
     CheckNow,
     ApplyStaged,
+    EnsureFirewall { port: u16 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -590,18 +591,13 @@ pub fn read_direct_listen_port_from_config(cfg_path: &Path) -> u16 {
         .unwrap_or(DEFAULT_DIRECT_PORT)
 }
 
-pub fn build_firewall_set_args(rule_name: &str, port: u16) -> Vec<String> {
+pub fn build_firewall_show_args(rule_name: &str) -> Vec<String> {
     vec![
         "advfirewall".into(),
         "firewall".into(),
-        "set".into(),
+        "show".into(),
         "rule".into(),
         format!("name={rule_name}"),
-        "new".into(),
-        format!("localport={port}"),
-        "action=allow".into(),
-        "enable=yes".into(),
-        "profile=any".into(),
     ]
 }
 
@@ -631,6 +627,142 @@ pub fn build_firewall_delete_args(rule_name: &str) -> Vec<String> {
     ]
 }
 
+fn decode_console_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MultiByteToWideChar(
+                code_page: u32,
+                flags: u32,
+                multi_byte_str: *const u8,
+                multi_byte_len: i32,
+                wide_char_str: *mut u16,
+                wide_char_len: i32,
+            ) -> i32;
+        }
+        const CP_OEMCP: u32 = 1;
+        let len = bytes.len().min(i32::MAX as usize) as i32;
+        let needed = unsafe {
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
+        };
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = unsafe {
+                MultiByteToWideChar(
+                    CP_OEMCP,
+                    0,
+                    bytes.as_ptr(),
+                    len,
+                    wide.as_mut_ptr(),
+                    needed,
+                )
+            };
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn port_matches_spec(val: &str, port: u16) -> bool {
+    for part in val.split(',') {
+        let p = part.trim();
+        if p.eq_ignore_ascii_case("any") || p == "任何" {
+            return true;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                if port >= lo && port <= hi {
+                    return true;
+                }
+            }
+        }
+        if p.parse::<u16>() == Ok(port) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct ParsedFirewallRule {
+    seen_header: bool,
+    enabled: bool,
+    direction_in: bool,
+    profiles_ok: bool,
+    protocol_ok: bool,
+    port_ok: bool,
+    action_allow: bool,
+}
+
+impl ParsedFirewallRule {
+    fn is_open(&self) -> bool {
+        self.seen_header
+            && self.enabled
+            && self.direction_in
+            && self.profiles_ok
+            && self.protocol_ok
+            && self.port_ok
+            && self.action_allow
+    }
+}
+
+/// Parses localized (English or Simplified Chinese) `netsh advfirewall firewall show rule`
+/// output and returns `true` when at least one enabled inbound Allow TCP rule covers `port`
+/// across all firewall profiles (`Domain` + `Private` + `Public` or `Any`).
+pub fn parse_firewall_rule_open(output: &str, port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let mut cur = ParsedFirewallRule::default();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let split = line.split_once(':').or_else(|| line.split_once('：'));
+        let Some((raw_k, raw_v)) = split else {
+            continue;
+        };
+        let key = raw_k.trim();
+        let val = raw_v.trim();
+        let key_lc = key.to_ascii_lowercase();
+        if key_lc == "rule name" || key == "规则名称" {
+            if cur.is_open() {
+                return true;
+            }
+            cur = ParsedFirewallRule {
+                seen_header: true,
+                ..Default::default()
+            };
+        } else if key_lc == "enabled" || key == "已启用" {
+            cur.enabled = val.eq_ignore_ascii_case("yes") || val == "是";
+        } else if key_lc == "direction" || key == "方向" {
+            cur.direction_in = val.eq_ignore_ascii_case("in") || val == "入" || val == "入站";
+        } else if key_lc == "profiles" || key == "配置文件" {
+            let v_lc = val.to_ascii_lowercase();
+            let all_en = v_lc.contains("any")
+                || (v_lc.contains("domain") && v_lc.contains("private") && v_lc.contains("public"));
+            let all_zh = val.contains("任何")
+                || (val.contains("域") && val.contains("专用") && val.contains("公用"));
+            cur.profiles_ok = all_en || all_zh;
+        } else if key_lc == "protocol" || key == "协议" {
+            let v_lc = val.to_ascii_lowercase();
+            cur.protocol_ok = v_lc == "tcp" || v_lc == "any" || val == "任何" || val == "6";
+        } else if key_lc == "localport" || key == "本地端口" {
+            cur.port_ok = port_matches_spec(val, port);
+        } else if key_lc == "action" || key == "操作" {
+            cur.action_allow = val.eq_ignore_ascii_case("allow") || val == "允许";
+        }
+    }
+    cur.is_open()
+}
+
 #[cfg(windows)]
 fn run_netsh(args: &[String]) -> anyhow::Result<std::process::Output> {
     use std::os::windows::process::CommandExt;
@@ -642,26 +774,51 @@ fn run_netsh(args: &[String]) -> anyhow::Result<std::process::Output> {
     Ok(out)
 }
 
-/// Ensures a Windows Firewall inbound TCP rule named [`FIREWALL_RULE_NAME`] allows `port`.
-/// Updates the existing rule in place so OTA version slot changes never break LAN direct connect.
+/// Checks (without elevation) whether Windows Firewall already has an active inbound TCP rule
+/// named [`FIREWALL_RULE_NAME`] allowing `port` across all profiles.
+pub fn is_direct_firewall_rule_open(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let show_args = build_firewall_show_args(FIREWALL_RULE_NAME);
+        let Ok(out) = run_netsh(&show_args) else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = decode_console_output(&out.stdout);
+        parse_firewall_rule_open(&text, port)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        false
+    }
+}
+
+/// Ensures a single clean Windows Firewall inbound TCP rule named [`FIREWALL_RULE_NAME`] allows
+/// `port`. Replaces any existing rules of the same name idempotently so duplicate/stale-port
+/// rules never accumulate across upgrades or port edits.
 pub fn ensure_direct_firewall_rule(port: u16) -> anyhow::Result<()> {
     if port == 0 {
         anyhow::bail!("invalid direct listen port 0");
     }
     #[cfg(windows)]
     {
-        let set_args = build_firewall_set_args(FIREWALL_RULE_NAME, port);
-        let set_out = run_netsh(&set_args)?;
-        if set_out.status.success() {
-            return Ok(());
-        }
+        // Delete existing rules first so stale port entries or duplicates cannot accumulate.
+        let del_args = build_firewall_delete_args(FIREWALL_RULE_NAME);
+        let _ = run_netsh(&del_args);
+
         let add_args = build_firewall_add_args(FIREWALL_RULE_NAME, port);
         let add_out = run_netsh(&add_args)?;
         if add_out.status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&add_out.stderr);
-        let stdout = String::from_utf8_lossy(&add_out.stdout);
+        let stderr = decode_console_output(&add_out.stderr);
+        let stdout = decode_console_output(&add_out.stdout);
         anyhow::bail!(
             "netsh add firewall rule failed ({}): {} {}",
             add_out.status,
@@ -1393,20 +1550,15 @@ mod tests {
 
     #[test]
     fn firewall_args_and_config_port_parsing() {
-        let set_args = build_firewall_set_args(FIREWALL_RULE_NAME, 19444);
+        let show_args = build_firewall_show_args(FIREWALL_RULE_NAME);
         assert_eq!(
-            set_args,
+            show_args,
             vec![
                 "advfirewall",
                 "firewall",
-                "set",
+                "show",
                 "rule",
                 "name=FlashDesk Direct TCP",
-                "new",
-                "localport=19444",
-                "action=allow",
-                "enable=yes",
-                "profile=any",
             ]
         );
         let add_args = build_firewall_add_args(FIREWALL_RULE_NAME, 29555);
@@ -1449,6 +1601,52 @@ mod tests {
         std::fs::write(&invalid, r#"{"direct_listen_port": 0}"#).unwrap();
         assert_eq!(read_direct_listen_port_from_config(&invalid), DEFAULT_DIRECT_PORT);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_firewall_rule_open_handles_en_zh_and_rejects_partial_rules() {
+        let en_open = "\
+Rule Name:                            FlashDesk Direct TCP
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+Protocol:                             TCP
+LocalPort:                            19444
+Action:                               Allow
+";
+        assert!(parse_firewall_rule_open(en_open, 19444));
+        assert!(!parse_firewall_rule_open(en_open, 19445));
+        assert!(!parse_firewall_rule_open(en_open, 0));
+
+        let zh_open = "\
+规则名称:                            FlashDesk Direct TCP
+----------------------------------------------------------------------
+已启用:                              是
+方向:                                入
+配置文件:                            域,专用,公用
+协议:                                TCP
+本地端口:                            24444
+操作:                                允许
+";
+        assert!(parse_firewall_rule_open(zh_open, 24444));
+        assert!(!parse_firewall_rule_open(zh_open, 19444));
+
+        // Private-only must not claim open across all profiles (e.g. Public Wi-Fi/LAN).
+        let private_only = en_open.replace("Domain,Private,Public", "Private");
+        assert!(!parse_firewall_rule_open(&private_only, 19444));
+
+        let disabled = en_open.replace("Enabled:                              Yes", "Enabled: No");
+        assert!(!parse_firewall_rule_open(&disabled, 19444));
+
+        let blocked = en_open.replace("Action:                               Allow", "Action: Block");
+        assert!(!parse_firewall_rule_open(&blocked, 19444));
+
+        // Multiple rule blocks: passes if a second block matches the requested port.
+        let multi = format!("{}\n{}", en_open, en_open.replace("19444", "25555"));
+        assert!(parse_firewall_rule_open(&multi, 25555));
+        assert!(parse_firewall_rule_open(&multi, 19444));
+        assert!(!parse_firewall_rule_open(&multi, 26666));
     }
 
     #[cfg(windows)]

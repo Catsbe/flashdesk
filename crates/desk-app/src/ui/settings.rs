@@ -90,7 +90,7 @@ pub fn render_settings(
     theme::gap(ui);
     relays_card(ui, state, &mut conf, &mut changed);
     theme::gap(ui);
-    stream_card(ui, &mut conf, &mut changed);
+    stream_card(ui, &mut conf, sys, &mut changed, &mut elevated_action);
     theme::gap(ui);
     unattended_card(
         ui,
@@ -510,7 +510,13 @@ fn relays_card(
     });
 }
 
-fn stream_card(ui: &mut egui::Ui, conf: &mut AppConfig, changed: &mut bool) {
+fn stream_card(
+    ui: &mut egui::Ui,
+    conf: &mut AppConfig,
+    sys: &SysStatus,
+    changed: &mut bool,
+    elevated_action: &mut Option<ElevatedServiceAction>,
+) {
     theme::card(ui, |ui| {
         theme::card_header(
             ui,
@@ -591,11 +597,34 @@ fn stream_card(ui: &mut egui::Ui, conf: &mut AppConfig, changed: &mut bool) {
         }
 
         theme::form_row(ui, "直连监听端口", |ui| {
-            let resp = ui.add(egui::DragValue::new(&mut conf.direct_listen_port).range(1024..=65535));
+            let resp =
+                ui.add(egui::DragValue::new(&mut conf.direct_listen_port).range(1024..=65535));
             if resp.drag_stopped() || resp.lost_focus() {
                 *changed = true;
             }
-            theme::hint(ui, "局域网直连使用的 TCP 端口，修改后重启 FlashDesk 生效");
+            let fw_label = if sys.direct_firewall_open {
+                "重新放行端口"
+            } else {
+                "立即放行端口"
+            };
+            if theme::small_button(ui, fw_label, Kind::Secondary)
+                .on_hover_text(format!(
+                    "在 Windows 防火墙添加/更新入站 TCP {} 放行规则",
+                    conf.direct_listen_port
+                ))
+                .clicked()
+            {
+                *elevated_action =
+                    Some(ElevatedServiceAction::OpenFirewall(conf.direct_listen_port));
+            }
+            let fw_hint = if !conf.allow_incoming {
+                "已关闭被控；开启「允许被远程控制」后会自动放行对应端口"
+            } else if sys.direct_firewall_open {
+                "局域网直连端口（防火墙已放行），修改后自动生效并放行"
+            } else {
+                "局域网直连端口（防火墙未放行），修改或点击按钮自动放行"
+            };
+            theme::hint(ui, fw_hint);
         });
     });
 }

@@ -127,6 +127,11 @@ struct Cli {
     /// Internal elevated helper: move a verified staged flashdesk-core.exe into versions/ and update state.json
     #[arg(long)]
     apply_staged_update: bool,
+    /// Internal elevated helper: configure Windows Firewall inbound rule for direct LAN TCP port
+    #[arg(long)]
+    open_firewall: bool,
+    #[arg(long)]
+    port: Option<u16>,
     #[arg(long)]
     install_dir: Option<PathBuf>,
     #[arg(long)]
@@ -346,10 +351,11 @@ fn main() -> Result<()> {
         || cli.stop_service
         || cli.sync_service_config
         || cli.apply_staged_update
+        || cli.open_firewall
     {
         init_logging(Some(&elevated_cli_log_path()));
         tracing::info!(
-            "elevated CLI v{} starting (install={}, uninstall={}, restart={}, start={}, stop={}, sync_cfg={}, apply_staged={})",
+            "elevated CLI v{} starting (install={}, uninstall={}, restart={}, start={}, stop={}, sync_cfg={}, apply_staged={}, open_fw={})",
             update::CORE_VERSION,
             cli.install_service,
             cli.uninstall_service,
@@ -357,7 +363,8 @@ fn main() -> Result<()> {
             cli.start_service,
             cli.stop_service,
             cli.sync_service_config,
-            cli.apply_staged_update
+            cli.apply_staged_update,
+            cli.open_firewall
         );
     } else if cli.service {
         let cfg_path = cli
@@ -439,6 +446,21 @@ fn main() -> Result<()> {
             tracing::error!("--apply-staged-update failed: {e:#}");
             return Err(e);
         }
+        return Ok(());
+    }
+    if cli.open_firewall {
+        let port = cli.port.unwrap_or_else(|| {
+            let src = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(SHARED_CONFIG_PATH));
+            base_common::read_direct_listen_port_from_config(&src)
+        });
+        if let Err(e) = base_common::ensure_direct_firewall_rule(port) {
+            tracing::error!("--open-firewall (port={port}) failed: {e:#}");
+            return Err(e);
+        }
+        tracing::info!("--open-firewall succeeded for TCP {port}");
         return Ok(());
     }
     if cli.service {
@@ -699,6 +721,8 @@ fn run_headless_agent(cfg_path: PathBuf) -> Result<()> {
         let mut last_mtime = std::fs::metadata(&cfg_path)
             .and_then(|m| m.modified())
             .ok();
+        let mut last_allow_incoming = cfg.allow_incoming;
+        let mut last_direct_port = cfg.direct_listen_port;
 
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -718,8 +742,26 @@ fn run_headless_agent(cfg_path: PathBuf) -> Result<()> {
             if cur_mtime != last_mtime {
                 last_mtime = cur_mtime;
                 let new_cfg = AppConfig::load_or_default(&cfg_path);
+                let need_fw = new_cfg.allow_incoming
+                    && (!last_allow_incoming || new_cfg.direct_listen_port != last_direct_port);
+                last_allow_incoming = new_cfg.allow_incoming;
+                last_direct_port = new_cfg.direct_listen_port;
                 *cfg_arc.lock().unwrap() = new_cfg.clone();
-                let _ = relay_tx.send(RelayCommand::ReloadConfig(new_cfg));
+                let _ = relay_tx.send(RelayCommand::ReloadConfig(new_cfg.clone()));
+                if need_fw {
+                    let port = new_cfg.direct_listen_port;
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = base_common::ensure_direct_firewall_rule(port) {
+                            tracing::warn!(
+                                "failed to update direct firewall rule for TCP {port} on config reload: {e:#}"
+                            );
+                        } else {
+                            tracing::info!(
+                                "updated direct firewall rule for TCP {port} after config reload"
+                            );
+                        }
+                    });
+                }
                 tracing::info!("reloaded agent config from {}", cfg_path.display());
             }
         }

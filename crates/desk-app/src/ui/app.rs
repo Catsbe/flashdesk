@@ -78,6 +78,8 @@ pub struct FlashDeskApp {
     elevated_op_rx: Option<std::sync::mpsc::Receiver<(String, Result<(), String>)>>,
     remote_check_rx: mpsc::UnboundedReceiver<()>,
     restarting_for_update: bool,
+    last_allow_incoming: bool,
+    last_direct_port: u16,
 }
 
 impl FlashDeskApp {
@@ -90,6 +92,8 @@ impl FlashDeskApp {
     ) -> Self {
         theme::install(&cc.egui_ctx);
 
+        let init_allow_incoming = cfg.allow_incoming;
+        let init_direct_port = cfg.direct_listen_port;
         let cfg_arc = Arc::new(Mutex::new(cfg.clone()));
         let relay_status = Arc::new(Mutex::new(RelayStatus::default()));
         let egui_ctx = cc.egui_ctx.clone();
@@ -146,6 +150,8 @@ impl FlashDeskApp {
             elevated_op_rx: None,
             remote_check_rx,
             restarting_for_update: false,
+            last_allow_incoming: init_allow_incoming,
+            last_direct_port: init_direct_port,
         }
     }
 
@@ -181,6 +187,11 @@ impl FlashDeskApp {
 
     fn save_and_reload_relay(&mut self, ctx: &egui::Context) {
         let snap = self.cfg.lock().unwrap().clone();
+        let prev_allow = self.last_allow_incoming;
+        let prev_port = self.last_direct_port;
+        self.last_allow_incoming = snap.allow_incoming;
+        self.last_direct_port = snap.direct_listen_port;
+
         if let Err(e) = snap.save(&self.cfg_path) {
             tracing::error!("failed to save config: {e}");
         }
@@ -199,10 +210,45 @@ impl FlashDeskApp {
                 );
             }
         }
-        let _ = self.relay_cmd_tx.send(RelayCommand::ReloadConfig(snap));
+        let _ = self.relay_cmd_tx.send(RelayCommand::ReloadConfig(snap.clone()));
+
+        let fw_open = self.sys.lock().unwrap().direct_firewall_open;
+        if snap.allow_incoming
+            && (!prev_allow || snap.direct_listen_port != prev_port)
+            && crate::service::health::agent_healthy()
+        {
+            if crate::update::write_ipc_ensure_firewall(snap.direct_listen_port).is_ok() {
+                spawn_delayed_firewall_recheck();
+            }
+        } else if should_auto_open_firewall(
+            prev_allow,
+            snap.allow_incoming,
+            prev_port,
+            snap.direct_listen_port,
+            fw_open,
+        ) {
+            self.trigger_elevated_action(
+                ctx,
+                ElevatedServiceAction::OpenFirewall(snap.direct_listen_port),
+            );
+        }
     }
 
     fn trigger_elevated_action(&mut self, ctx: &egui::Context, act: ElevatedServiceAction) {
+        if let ElevatedServiceAction::OpenFirewall(port) = act {
+            if crate::service::health::agent_healthy()
+                && crate::update::write_ipc_ensure_firewall(port).is_ok()
+            {
+                self.push_toast(
+                    ctx,
+                    theme::Tone::Ok,
+                    format!("已通知后台服务放行局域网端口 TCP {port}（免 UAC）"),
+                );
+                spawn_delayed_firewall_recheck();
+                return;
+            }
+        }
+
         if self.elevated_op_rx.is_some() {
             self.push_toast(
                 ctx,
@@ -211,53 +257,90 @@ impl FlashDeskApp {
             );
             return;
         }
-        let (label, args, ok_msg) = match act {
+        enum OpKind {
+            ElevatedCmd(String),
+            InProcessFirewall(u16),
+        }
+        let (label, kind, ok_msg, need_fw_recheck) = match act {
             ElevatedServiceAction::InstallService => {
                 let _ = self.cfg.lock().unwrap().save(&self.cfg_path);
                 (
                     "安装并启动系统服务",
-                    format!("--install-service --config \"{}\"", self.cfg_path.display()),
-                    "已安装并启动 FlashDeskService 系统服务",
+                    OpKind::ElevatedCmd(format!(
+                        "--install-service --config \"{}\"",
+                        self.cfg_path.display()
+                    )),
+                    "已安装并启动 FlashDeskService 系统服务".to_string(),
+                    true,
                 )
             }
             ElevatedServiceAction::UninstallService => (
                 "停止并卸载系统服务",
-                "--uninstall-service".to_string(),
-                "已停止并卸载 FlashDeskService 系统服务",
+                OpKind::ElevatedCmd("--uninstall-service".to_string()),
+                "已停止并卸载 FlashDeskService 系统服务".to_string(),
+                true,
             ),
             ElevatedServiceAction::RestartService => (
                 "重启系统服务",
-                "--restart-service".to_string(),
-                "已重启 FlashDeskService 系统服务",
+                OpKind::ElevatedCmd("--restart-service".to_string()),
+                "已重启 FlashDeskService 系统服务".to_string(),
+                true,
             ),
             ElevatedServiceAction::StartService => (
                 "启动系统服务",
-                "--start-service".to_string(),
-                "已启动 FlashDeskService 系统服务",
+                OpKind::ElevatedCmd("--start-service".to_string()),
+                "已启动 FlashDeskService 系统服务".to_string(),
+                true,
             ),
             ElevatedServiceAction::SyncServiceConfig => {
                 let _ = self.cfg.lock().unwrap().save(&self.cfg_path);
                 (
                     "同步配置到系统服务",
-                    format!("--sync-service-config --config \"{}\"", self.cfg_path.display()),
-                    "已同步最新配置到系统服务（3 秒内生效）",
+                    OpKind::ElevatedCmd(format!(
+                        "--sync-service-config --config \"{}\"",
+                        self.cfg_path.display()
+                    )),
+                    "已同步最新配置到系统服务（3 秒内生效）".to_string(),
+                    true,
+                )
+            }
+            ElevatedServiceAction::OpenFirewall(port) => {
+                let kind = if crate::service::health::current_process_elevated() {
+                    OpKind::InProcessFirewall(port)
+                } else {
+                    OpKind::ElevatedCmd(format!("--open-firewall --port {port}"))
+                };
+                (
+                    "放行局域网防火墙端口",
+                    kind,
+                    format!("已放行局域网直连端口 TCP {port}"),
+                    true,
                 )
             }
         };
-        self.push_toast(
-            ctx,
-            theme::Tone::Info,
-            format!("正在请求管理员权限执行「{label}」，请在 UAC 弹窗中确认…"),
-        );
+        let prompt = match &kind {
+            OpKind::InProcessFirewall(_) => format!("正在执行「{label}」…"),
+            OpKind::ElevatedCmd(_) => {
+                format!("正在请求管理员权限执行「{label}」，请在 UAC 弹窗中确认…")
+            }
+        };
+        self.push_toast(ctx, theme::Tone::Info, prompt);
         let (tx, rx) = std::sync::mpsc::channel();
         self.elevated_op_rx = Some(rx);
         let egui_ctx = ctx.clone();
-        let ok_msg = ok_msg.to_string();
         if std::thread::Builder::new()
             .name("flashdesk-uac-cmd".into())
             .spawn(move || {
-                let res = crate::service::install::launch_elevated_service_cmd(&args)
-                    .map_err(|e| format!("{e:#}"));
+                let res = match kind {
+                    OpKind::ElevatedCmd(args) => {
+                        crate::service::install::launch_elevated_service_cmd(&args)
+                    }
+                    OpKind::InProcessFirewall(port) => base_common::ensure_direct_firewall_rule(port),
+                }
+                .map_err(|e| format!("{e:#}"));
+                if need_fw_recheck {
+                    crate::ui::sysinfo::request_firewall_recheck();
+                }
                 let _ = tx.send((ok_msg, res));
                 egui_ctx.request_repaint();
             })
@@ -972,5 +1055,47 @@ impl eframe::App for FlashDeskApp {
                 crate::service::install::stop_service_for_app_exit();
             }
         }
+    }
+}
+
+pub(crate) fn should_auto_open_firewall(
+    prev_allow: bool,
+    now_allow: bool,
+    prev_port: u16,
+    now_port: u16,
+    fw_currently_open: bool,
+) -> bool {
+    if !now_allow {
+        return false;
+    }
+    if now_port != prev_port {
+        return true;
+    }
+    !prev_allow && !fw_currently_open
+}
+
+fn spawn_delayed_firewall_recheck() {
+    let _ = std::thread::Builder::new()
+        .name("flashdesk-fw-recheck".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            crate::ui::sysinfo::request_firewall_recheck();
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            crate::ui::sysinfo::request_firewall_recheck();
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_auto_open_firewall;
+
+    #[test]
+    fn auto_open_firewall_only_triggers_when_incoming_enabled_or_port_changed() {
+        assert!(!should_auto_open_firewall(true, false, 19444, 19444, false));
+        assert!(!should_auto_open_firewall(false, false, 19444, 29444, false));
+        assert!(should_auto_open_firewall(false, true, 19444, 19444, false));
+        assert!(!should_auto_open_firewall(false, true, 19444, 19444, true));
+        assert!(should_auto_open_firewall(true, true, 19444, 29444, true));
+        assert!(!should_auto_open_firewall(true, true, 19444, 19444, false));
     }
 }

@@ -683,6 +683,15 @@ pub fn write_ipc_check_now() -> Result<()> {
     Ok(())
 }
 
+pub fn write_ipc_ensure_firewall(port: u16) -> Result<()> {
+    let req = UpdateIpcRequest {
+        action: UpdateIpcAction::EnsureFirewall { port },
+        requested_at: unix_now(),
+    };
+    write_json_atomic(Path::new(UPDATE_IPC_REQUEST_PATH), &req)?;
+    Ok(())
+}
+
 /// Spawns the stable `<InstallDir>\FlashDesk.exe --wait-pid <self_pid>` so the new version waits
 /// for the current GUI process to release the single-instance mutex before starting.
 pub fn restart_via_launcher(install_dir: &Path) -> Result<()> {
@@ -735,8 +744,21 @@ pub fn spawn_agent_update_task(
                     if ipc_path.is_file() {
                         if let Some(req) = read_json_opt::<UpdateIpcRequest>(&ipc_path) {
                             let _ = std::fs::remove_file(&ipc_path);
-                            if req.action == UpdateIpcAction::CheckNow {
-                                should_check = true;
+                            match req.action {
+                                UpdateIpcAction::CheckNow => should_check = true,
+                                UpdateIpcAction::EnsureFirewall { port } => {
+                                    tokio::task::spawn_blocking(move || {
+                                        match base_common::ensure_direct_firewall_rule(port) {
+                                            Ok(()) => tracing::info!(
+                                                "agent ensured direct LAN firewall rule for TCP {port} via IPC"
+                                            ),
+                                            Err(e) => tracing::warn!(
+                                                "agent failed to ensure direct LAN firewall rule for TCP {port} via IPC: {e:#}"
+                                            ),
+                                        }
+                                    });
+                                }
+                                UpdateIpcAction::ApplyStaged => {}
                             }
                         } else {
                             let _ = std::fs::remove_file(&ipc_path);

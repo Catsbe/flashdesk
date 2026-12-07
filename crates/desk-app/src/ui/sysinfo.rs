@@ -15,14 +15,26 @@ use base_common::{
     UPDATE_STATUS_PATH,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const FW_RECHECK_INTERVAL: Duration = Duration::from_secs(20);
+
+static FW_FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the background status poller so Windows Firewall rule status updates immediately after
+/// toggling LAN access or running `--open-firewall`.
+pub fn request_firewall_recheck() {
+    FW_FORCE_REFRESH.store(true, Ordering::Release);
+}
 
 #[derive(Clone, PartialEq)]
 pub struct SysStatus {
     pub service: ServiceState,
     pub agent_ok: bool,
     pub service_config_synced: bool,
+    pub direct_firewall_open: bool,
     pub vdd_details: String,
     pub lan_ip: String,
     pub install_layout: InstallLayout,
@@ -32,7 +44,7 @@ pub struct SysStatus {
 
 pub type SharedSysStatus = Arc<Mutex<SysStatus>>;
 
-fn probe(cfg: &Arc<Mutex<AppConfig>>) -> SysStatus {
+fn probe(cfg: &Arc<Mutex<AppConfig>>, direct_firewall_open: bool) -> SysStatus {
     let service = query_service_state();
     let cfg_snap = cfg.lock().unwrap().clone();
     let service_config_synced =
@@ -46,6 +58,7 @@ fn probe(cfg: &Arc<Mutex<AppConfig>>) -> SysStatus {
         service,
         agent_ok: agent_healthy(),
         service_config_synced,
+        direct_firewall_open,
         vdd_details: detect_vdd_status().details,
         lan_ip: local_lan_ip(),
         install_layout,
@@ -60,13 +73,33 @@ pub fn spawn_status_poller(
     cfg: Arc<Mutex<AppConfig>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> SharedSysStatus {
-    let shared = Arc::new(Mutex::new(probe(&cfg)));
+    let init_port = cfg.lock().unwrap().direct_listen_port;
+    let mut last_fw_port = init_port;
+    let mut last_fw_open = base_common::is_direct_firewall_rule_open(init_port);
+    let mut last_fw_checked = Instant::now();
+
+    let shared = Arc::new(Mutex::new(probe(&cfg, last_fw_open)));
     let poll = Arc::clone(&shared);
     let _ = std::thread::Builder::new()
         .name("flashdesk-ui-status".into())
         .spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let next = probe(&cfg);
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(200));
+                if FW_FORCE_REFRESH.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            let cur_port = cfg.lock().unwrap().direct_listen_port;
+            let forced = FW_FORCE_REFRESH.swap(false, Ordering::AcqRel);
+            if forced
+                || cur_port != last_fw_port
+                || last_fw_checked.elapsed() >= FW_RECHECK_INTERVAL
+            {
+                last_fw_port = cur_port;
+                last_fw_open = base_common::is_direct_firewall_rule_open(cur_port);
+                last_fw_checked = Instant::now();
+            }
+            let next = probe(&cfg, last_fw_open);
             let changed = {
                 let mut cur = poll.lock().unwrap();
                 let changed = *cur != next;

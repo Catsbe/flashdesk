@@ -20,6 +20,7 @@ pub enum ElevatedServiceAction {
     RestartService,
     StartService,
     SyncServiceConfig,
+    OpenFirewall(u16),
 }
 
 pub enum HomeAction {
@@ -288,15 +289,35 @@ fn this_device_card(
                             theme::chip(ui, "本机", c::ACCENT_HOVER, c::ACCENT_SOFT);
                         });
                         // ID and LAN address share a line only when both fit.
+                        let lan_allow = conf.allow_incoming;
+                        let lan_port = conf.direct_listen_port;
                         if ui.available_width() >= 470.0 {
                             ui.horizontal(|ui| {
                                 id_line(ui, state, &id_str);
                                 ui.add_space(8.0);
-                                lan_line(ui, state, &lan);
+                                lan_line(
+                                    ui,
+                                    state,
+                                    &lan,
+                                    lan_allow,
+                                    lan_port,
+                                    sys.direct_firewall_open,
+                                    action,
+                                );
                             });
                         } else {
                             ui.horizontal(|ui| id_line(ui, state, &id_str));
-                            ui.horizontal(|ui| lan_line(ui, state, &lan));
+                            ui.horizontal(|ui| {
+                                lan_line(
+                                    ui,
+                                    state,
+                                    &lan,
+                                    lan_allow,
+                                    lan_port,
+                                    sys.direct_firewall_open,
+                                    action,
+                                )
+                            });
                         }
                     });
                 });
@@ -435,13 +456,31 @@ fn id_line(ui: &mut egui::Ui, state: &mut HomeState, id_str: &str) {
     }
 }
 
-fn lan_line(ui: &mut egui::Ui, state: &mut HomeState, lan: &str) {
+fn lan_line(
+    ui: &mut egui::Ui,
+    state: &mut HomeState,
+    lan: &str,
+    allow_incoming: bool,
+    direct_port: u16,
+    firewall_open: bool,
+    action: &mut HomeAction,
+) {
     ui.spacing_mut().item_spacing.x = 6.0;
     ui.label(theme::faint("局域网直连"));
     ui.label(theme::mono(lan));
     if theme::small_button(ui, "复制", Kind::Ghost).clicked() {
         ui.ctx().copy_text(lan.to_string());
         toast(ui, state, Tone::Ok, "已复制局域网直连地址");
+    }
+    if allow_incoming && !firewall_open {
+        if theme::small_button(ui, "放行端口", Kind::Secondary)
+            .on_hover_text(format!(
+                "Windows 防火墙尚未放行 TCP {direct_port}，点击自动添加入站放行规则"
+            ))
+            .clicked()
+        {
+            *action = HomeAction::RunElevated(ElevatedServiceAction::OpenFirewall(direct_port));
+        }
     }
 }
 
