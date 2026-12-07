@@ -66,6 +66,23 @@ const DESKTOP_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const DESKTOP_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 /// How long dropping a worker waits for it to release its D3D objects before detaching it.
 const WORKER_EXIT_WAIT: Duration = Duration::from_millis(500);
+/// Consecutive `Reacquired` outcomes on the same worker without delivering a frame before
+/// assuming DXGI on that thread is wedged (e.g. poisoned by a `Winlogon -> Default` switch)
+/// and moving capture to a fresh thread.
+const WORKER_REACQUIRE_RESPAWN_THRESHOLD: u32 = 2;
+/// Settle pause before spawning a replacement worker after an unhealthy worker exits.
+const UNHEALTHY_RESPAWN_SETTLE: Duration = Duration::from_millis(80);
+/// Minimum interval between unhealthy-worker respawns so persistent failures cannot spin.
+const UNHEALTHY_RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
+
+fn should_respawn_unhealthy_worker(
+    consecutive_reacquired: u32,
+    now: Instant,
+    backoff_until: Option<Instant>,
+) -> bool {
+    consecutive_reacquired >= WORKER_REACQUIRE_RESPAWN_THRESHOLD
+        && backoff_until.is_none_or(|t| now >= t)
+}
 
 /// Real screen capture for agent mode, following the input desktop (`Default` <-> `Winlogon` on
 /// lock / unlock / UAC) by **moving to a new thread** instead of re-attaching the old one.
@@ -83,6 +100,10 @@ pub struct DesktopBoundCapturer {
     next_desktop_check: Instant,
     /// Set when a new worker could not attach to the input desktop: no restarts before then.
     restart_backoff_until: Option<Instant>,
+    /// Consecutive `Reacquired` results from the current worker with no delivered frame.
+    consecutive_reacquired: u32,
+    /// Cool-down after respawning an unhealthy worker on the same desktop.
+    unhealthy_respawn_backoff_until: Option<Instant>,
 }
 
 struct CaptureWorker {
@@ -178,6 +199,8 @@ impl DesktopBoundCapturer {
             worker: Some(worker),
             next_desktop_check: Instant::now() + DESKTOP_CHECK_INTERVAL,
             restart_backoff_until: None,
+            consecutive_reacquired: 0,
+            unhealthy_respawn_backoff_until: None,
         })
     }
 
@@ -202,6 +225,8 @@ impl DesktopBoundCapturer {
         if let Some(old) = self.worker.take() {
             old.stop();
         }
+        self.consecutive_reacquired = 0;
+        self.unhealthy_respawn_backoff_until = None;
         let worker = CaptureWorker::spawn(self.monitor_index)?;
         if worker.desktop.as_deref() == Some(input.as_str()) {
             self.restart_backoff_until = None;
@@ -215,6 +240,29 @@ impl DesktopBoundCapturer {
         self.worker = Some(worker);
         Ok(true)
     }
+
+    /// Replaces a worker on the same desktop whose DXGI duplication keeps losing without
+    /// delivering a frame (for instance right after a `Winlogon -> Default` UAC return).
+    fn respawn_unhealthy_worker(&mut self) -> Result<()> {
+        let desktop = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.desktop.clone())
+            .unwrap_or_else(|| "?".to_string());
+        tracing::warn!(
+            "capture worker on desktop '{desktop}' returned {} consecutive Reacquired without a frame; respawning on a fresh thread",
+            self.consecutive_reacquired
+        );
+        if let Some(old) = self.worker.take() {
+            old.stop();
+        }
+        self.consecutive_reacquired = 0;
+        std::thread::sleep(UNHEALTHY_RESPAWN_SETTLE);
+        self.unhealthy_respawn_backoff_until = Some(Instant::now() + UNHEALTHY_RESPAWN_BACKOFF);
+        let worker = CaptureWorker::spawn(self.monitor_index)?;
+        self.worker = Some(worker);
+        Ok(())
+    }
 }
 
 impl FrameSource for DesktopBoundCapturer {
@@ -227,10 +275,19 @@ impl FrameSource for DesktopBoundCapturer {
         if now >= self.next_desktop_check && self.follow_input_desktop(now)? {
             return Ok(CaptureOutcome::Reacquired);
         }
+        if should_respawn_unhealthy_worker(
+            self.consecutive_reacquired,
+            now,
+            self.unhealthy_respawn_backoff_until,
+        ) {
+            self.respawn_unhealthy_worker()?;
+            return Ok(CaptureOutcome::Reacquired);
+        }
         if self.worker.is_none() {
             // A previous restart failed (desktop mid-switch); try again now.
             let worker = CaptureWorker::spawn(self.monitor_index)?;
             self.worker = Some(worker);
+            self.consecutive_reacquired = 0;
             return Ok(CaptureOutcome::Reacquired);
         }
         let worker = self.worker.as_ref().expect("worker present");
@@ -244,13 +301,24 @@ impl FrameSource for DesktopBoundCapturer {
                     .recv()
                     .map_err(|_| anyhow::anyhow!("capture worker exited"))?
             });
-        if res.is_err() && self.worker.as_ref().is_some_and(|w| w.handle.is_finished()) {
-            self.worker = None;
-        }
-        if matches!(res, Ok(CaptureOutcome::Reacquired)) {
-            // Usually the duplication was lost to a desktop switch: follow it on the next call
-            // instead of waiting for the periodic check.
-            self.next_desktop_check = Instant::now();
+        match &res {
+            Ok(CaptureOutcome::Frame(_)) => {
+                self.consecutive_reacquired = 0;
+                self.unhealthy_respawn_backoff_until = None;
+            }
+            Ok(CaptureOutcome::Reacquired) => {
+                self.consecutive_reacquired = self.consecutive_reacquired.saturating_add(1);
+                // Usually the duplication was lost to a desktop switch: follow it on the next call
+                // instead of waiting for the periodic check.
+                self.next_desktop_check = Instant::now();
+            }
+            Ok(CaptureOutcome::Unchanged) => {}
+            Err(_) => {
+                if self.worker.as_ref().is_some_and(|w| w.handle.is_finished()) {
+                    self.worker = None;
+                    self.consecutive_reacquired = 0;
+                }
+            }
         }
         res
     }
@@ -265,5 +333,40 @@ impl Drop for DesktopBoundCapturer {
         if let Some(w) = self.worker.take() {
             w.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhealthy_worker_respawn_obeys_threshold_and_backoff() {
+        let now = Instant::now();
+        assert!(!should_respawn_unhealthy_worker(0, now, None));
+        assert!(!should_respawn_unhealthy_worker(
+            WORKER_REACQUIRE_RESPAWN_THRESHOLD - 1,
+            now,
+            None,
+        ));
+        assert!(should_respawn_unhealthy_worker(
+            WORKER_REACQUIRE_RESPAWN_THRESHOLD,
+            now,
+            None,
+        ));
+
+        let active_backoff = Some(now + Duration::from_millis(500));
+        assert!(!should_respawn_unhealthy_worker(
+            WORKER_REACQUIRE_RESPAWN_THRESHOLD,
+            now,
+            active_backoff,
+        ));
+
+        let expired_backoff = Some(now - Duration::from_millis(1));
+        assert!(should_respawn_unhealthy_worker(
+            WORKER_REACQUIRE_RESPAWN_THRESHOLD,
+            now,
+            expired_backoff,
+        ));
     }
 }

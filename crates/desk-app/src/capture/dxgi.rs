@@ -43,6 +43,14 @@ impl Drop for ReleaseGuard<'_> {
     }
 }
 
+struct DxgiPipeline {
+    #[allow(dead_code)]
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    staging: ID3D11Texture2D,
+}
+
 pub struct DxgiSingleCapturer {
     pub target: MonitorTarget,
     /// Agent mode (inside a `DesktopBoundCapturer` worker): when the duplication is lost because
@@ -51,16 +59,15 @@ pub struct DxgiSingleCapturer {
     agent_mode: bool,
     width: u32,
     height: u32,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
+    pipeline: Option<DxgiPipeline>,
     has_first_frame: bool,
     last_bgra: Vec<u8>,
     start_time: Instant,
     /// Rate limit for the "duplication lost" log line.
     last_lost_report: Option<Instant>,
     lost_since_report: u32,
+    /// Consecutive duplication losses without delivering a real frame.
+    consecutive_losses: u32,
     /// When the current duplication was created (first-frame watchdog).
     dupl_created_at: Instant,
 }
@@ -72,6 +79,38 @@ const LOST_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// "connecting" forever without forwarding any input that could wake the display. After this
 /// long without a first frame the picture is seeded from a GDI snapshot (black if that fails).
 const FIRST_FRAME_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Consecutive `AcquireNextFrame` losses (without delivering any real frame in between) before
+/// giving up on DXGI for this capturer so `SingleCapturer` can fall back to GDI.
+const MAX_CONSECUTIVE_DXGI_LOSSES: u32 = 4;
+/// Brief pause after dropping the old duplication so DWM finishes transitioning desktops before
+/// creating the replacement duplication.
+const REBUILD_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Returns `true` when `AcquireNextFrame` succeeded without presenting a desktop image (e.g. a
+/// cursor-only update or an uninitialized surface on a fresh duplication).
+fn is_empty_dxgi_update(last_present_time: i64, accumulated_frames: u32) -> bool {
+    last_present_time == 0 && accumulated_frames == 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LossAction {
+    Rebuild { settle: std::time::Duration },
+    GiveUp,
+}
+
+fn on_duplication_loss(consecutive_losses: u32, is_invalid_call: bool) -> LossAction {
+    if consecutive_losses > MAX_CONSECUTIVE_DXGI_LOSSES {
+        LossAction::GiveUp
+    } else if is_invalid_call || consecutive_losses >= 2 {
+        LossAction::Rebuild {
+            settle: REBUILD_SETTLE_DELAY,
+        }
+    } else {
+        LossAction::Rebuild {
+            settle: std::time::Duration::ZERO,
+        }
+    }
+}
 
 /// What a capture does when DXGI reported no new desktop image.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,15 +147,18 @@ impl DxgiSingleCapturer {
             agent_mode,
             width,
             height,
-            device,
-            context,
-            duplication,
-            staging,
+            pipeline: Some(DxgiPipeline {
+                device,
+                context,
+                duplication,
+                staging,
+            }),
             has_first_frame: false,
             last_bgra: Vec::new(),
             start_time: Instant::now(),
             last_lost_report: None,
             lost_since_report: 0,
+            consecutive_losses: 0,
             dupl_created_at: Instant::now(),
         })
     }
@@ -166,18 +208,28 @@ impl DxgiSingleCapturer {
     }
 
     /// Re-creates the duplication on the thread's current desktop (mode change, transient loss).
-    /// Deliberately no `SetThreadDesktop` here: after a desktop switch this D3D thread could never
-    /// get a working duplication again (Pitfall #22); `capture::DesktopBoundCapturer` follows the
-    /// input desktop with a fresh thread instead.
-    fn rebuild(&mut self) -> Result<()> {
+    /// Drops the old D3D/DXGI pipeline *before* creating the new one so two duplications of the
+    /// same output never overlap. Deliberately no `SetThreadDesktop` here: after a desktop switch
+    /// this D3D thread could never get a working duplication again (Pitfall #22);
+    /// `capture::DesktopBoundCapturer` follows the input desktop with a fresh thread instead.
+    fn rebuild(&mut self, settle: std::time::Duration) -> Result<()> {
+        self.pipeline = None;
+        if !settle.is_zero() {
+            std::thread::sleep(settle);
+        }
         let (width, height, device, context, duplication, staging) =
             init_duplication(self.target.adapter_idx, self.target.output_idx)?;
+        if (width, height) != (self.width, self.height) {
+            self.last_bgra.clear();
+        }
         self.width = width;
         self.height = height;
-        self.device = device;
-        self.context = context;
-        self.duplication = duplication;
-        self.staging = staging;
+        self.pipeline = Some(DxgiPipeline {
+            device,
+            context,
+            duplication,
+            staging,
+        });
         self.has_first_frame = false;
         self.dupl_created_at = Instant::now();
         Ok(())
@@ -185,12 +237,17 @@ impl DxgiSingleCapturer {
 
     /// Captures latest BGRA frame into `self.last_bgra`.
     fn acquire_bgra(&mut self, timeout_ms: u32) -> Result<AcquireState> {
+        if self.pipeline.is_none() {
+            self.rebuild(REBUILD_SETTLE_DELAY)?;
+            return Ok(AcquireState::Reacquired);
+        }
+
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
-        let acquire_res = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+        let acquire_res = {
+            let duplication = &self.pipeline.as_ref().expect("pipeline present").duplication;
+            unsafe { duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) }
         };
 
         if let Err(e) = acquire_res {
@@ -207,62 +264,86 @@ impl DxgiSingleCapturer {
                     // and moves capture to a fresh thread on the new desktop (Pitfall #22).
                     return Ok(AcquireState::Reacquired);
                 }
+                self.consecutive_losses = self.consecutive_losses.saturating_add(1);
                 self.lost_since_report += 1;
-                if self
-                    .last_lost_report
-                    .is_none_or(|t| t.elapsed() >= LOST_REPORT_INTERVAL)
-                {
-                    tracing::info!(
-                        "DXGI duplication of {} lost ({:#010x}, {}x since last report); re-creating it",
-                        self.target.info.name,
-                        e.code().0 as u32,
-                        self.lost_since_report
-                    );
-                    self.last_lost_report = Some(Instant::now());
-                    self.lost_since_report = 0;
+                match on_duplication_loss(
+                    self.consecutive_losses,
+                    e.code() == DXGI_ERROR_INVALID_CALL,
+                ) {
+                    LossAction::GiveUp => {
+                        tracing::warn!(
+                            "DXGI duplication of {} lost {}x in a row ({:#010x}) without delivering a frame; falling back",
+                            self.target.info.name,
+                            self.consecutive_losses,
+                            e.code().0 as u32,
+                        );
+                        self.pipeline = None;
+                        return Err(anyhow::Error::from(e).context(format!(
+                            "DXGI duplication lost {}x in a row",
+                            self.consecutive_losses
+                        )));
+                    }
+                    LossAction::Rebuild { settle } => {
+                        if self
+                            .last_lost_report
+                            .is_none_or(|t| t.elapsed() >= LOST_REPORT_INTERVAL)
+                        {
+                            tracing::info!(
+                                "DXGI duplication of {} lost ({:#010x}, {}x since last report, consecutive={}); re-creating it",
+                                self.target.info.name,
+                                e.code().0 as u32,
+                                self.lost_since_report,
+                                self.consecutive_losses,
+                            );
+                            self.last_lost_report = Some(Instant::now());
+                            self.lost_since_report = 0;
+                        }
+                        self.rebuild(settle)?;
+                        return Ok(AcquireState::Reacquired);
+                    }
                 }
-                self.rebuild()?;
-                return Ok(AcquireState::Reacquired);
             }
             return Err(e.into());
         }
 
-        let _guard = ReleaseGuard(&self.duplication);
-
-        if self.has_first_frame
-            && frame_info.LastPresentTime == 0
-            && frame_info.AccumulatedFrames == 0
         {
-            return Ok(AcquireState::Unchanged);
-        }
+            let pipeline = self.pipeline.as_ref().expect("pipeline present");
+            let _guard = ReleaseGuard(&pipeline.duplication);
 
-        let Some(res) = resource else {
-            return Ok(AcquireState::Unchanged);
-        };
-        let tex: ID3D11Texture2D = res.cast()?;
-
-        unsafe {
-            self.context.CopyResource(&self.staging, &tex);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-
-            let row_bytes = self.width as usize * 4;
-            let total_bytes = row_bytes * self.height as usize;
-            if self.last_bgra.len() != total_bytes {
-                self.last_bgra.resize(total_bytes, 0);
+            if is_empty_dxgi_update(frame_info.LastPresentTime, frame_info.AccumulatedFrames) {
+                return Ok(AcquireState::Unchanged);
             }
-            let pitch = mapped.RowPitch as usize;
-            let src_ptr = mapped.pData as *const u8;
-            for y in 0..self.height as usize {
-                let src_row = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
-                let dst_row = &mut self.last_bgra[y * row_bytes..(y + 1) * row_bytes];
-                dst_row.copy_from_slice(src_row);
+
+            let Some(res) = resource else {
+                return Ok(AcquireState::Unchanged);
+            };
+            let tex: ID3D11Texture2D = res.cast()?;
+
+            unsafe {
+                pipeline.context.CopyResource(&pipeline.staging, &tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                pipeline
+                    .context
+                    .Map(&pipeline.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+
+                let row_bytes = self.width as usize * 4;
+                let total_bytes = row_bytes * self.height as usize;
+                if self.last_bgra.len() != total_bytes {
+                    self.last_bgra.resize(total_bytes, 0);
+                }
+                let pitch = mapped.RowPitch as usize;
+                let src_ptr = mapped.pData as *const u8;
+                for y in 0..self.height as usize {
+                    let src_row = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
+                    let dst_row = &mut self.last_bgra[y * row_bytes..(y + 1) * row_bytes];
+                    dst_row.copy_from_slice(src_row);
+                }
+                pipeline.context.Unmap(&pipeline.staging, 0);
             }
-            self.context.Unmap(&self.staging, 0);
         }
 
         self.has_first_frame = true;
+        self.consecutive_losses = 0;
         Ok(AcquireState::Updated)
     }
 
@@ -755,6 +836,7 @@ impl CompositeCapturer {
 
     pub fn capture_next(&mut self, timeout_ms: u32, force_frame: bool) -> Result<CaptureOutcome> {
         let mut any_updated = false;
+        let mut any_reacquired = false;
         for (idx, cap) in self.capturers.iter_mut().enumerate() {
             let wait = if idx == 0 { timeout_ms } else { 0 };
             match cap.acquire_bgra(wait) {
@@ -762,6 +844,7 @@ impl CompositeCapturer {
                     any_updated = true;
                 }
                 Ok(AcquireState::Reacquired) => {
+                    any_reacquired = true;
                     if !cap.last_bgra().is_empty() {
                         any_updated = true;
                     }
@@ -773,6 +856,9 @@ impl CompositeCapturer {
             }
         }
 
+        if !any_updated && any_reacquired {
+            return Ok(CaptureOutcome::Reacquired);
+        }
         if !any_updated && !force_frame {
             return Ok(CaptureOutcome::Unchanged);
         }
@@ -906,6 +992,52 @@ mod tests {
         assert_eq!(on_no_new_frame(true, false, short), NoNewFrame::Skip);
         // Starving: seed instead of waiting forever.
         assert_eq!(on_no_new_frame(true, false, long), NoNewFrame::Seed);
+    }
+
+    #[test]
+    fn empty_dxgi_update_is_always_skipped() {
+        assert!(is_empty_dxgi_update(0, 0));
+        assert!(!is_empty_dxgi_update(1, 0));
+        assert!(!is_empty_dxgi_update(0, 1));
+        assert!(!is_empty_dxgi_update(12345, 2));
+    }
+
+    #[test]
+    fn duplication_loss_policy_rebuilds_with_settle_then_gives_up() {
+        assert_eq!(
+            on_duplication_loss(1, false),
+            LossAction::Rebuild {
+                settle: std::time::Duration::ZERO
+            }
+        );
+        assert_eq!(
+            on_duplication_loss(1, true),
+            LossAction::Rebuild {
+                settle: REBUILD_SETTLE_DELAY
+            }
+        );
+        for losses in 2..=MAX_CONSECUTIVE_DXGI_LOSSES {
+            assert_eq!(
+                on_duplication_loss(losses, false),
+                LossAction::Rebuild {
+                    settle: REBUILD_SETTLE_DELAY
+                }
+            );
+            assert_eq!(
+                on_duplication_loss(losses, true),
+                LossAction::Rebuild {
+                    settle: REBUILD_SETTLE_DELAY
+                }
+            );
+        }
+        assert_eq!(
+            on_duplication_loss(MAX_CONSECUTIVE_DXGI_LOSSES + 1, false),
+            LossAction::GiveUp
+        );
+        assert_eq!(
+            on_duplication_loss(MAX_CONSECUTIVE_DXGI_LOSSES + 1, true),
+            LossAction::GiveUp
+        );
     }
 
     /// The seed is a real GDI snapshot with the duplication's exact size. Needs a real
