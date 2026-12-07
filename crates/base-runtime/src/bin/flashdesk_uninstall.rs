@@ -20,10 +20,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, DeleteService, OpenSCManagerW, OpenServiceW,
-    QueryServiceConfigW, QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_HANDLE,
-    SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
-    SERVICE_CONTROL_STOP, SERVICE_QUERY_CONFIG, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
-    SERVICE_STOPPED,
+    QueryServiceConfigW, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
+    SC_MANAGER_CONNECT, SERVICE_ALL_ACCESS, SERVICE_CONTROL_STOP, SERVICE_QUERY_CONFIG,
+    SERVICE_STATUS, SERVICE_STOPPED,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
@@ -31,8 +30,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::{
-    SHGetFolderPathW, ShellExecuteW, CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS,
-    CSIDL_DESKTOPDIRECTORY, CSIDL_PROGRAMS,
+    ShellExecuteW, CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS, CSIDL_DESKTOPDIRECTORY,
+    CSIDL_PROGRAMS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
@@ -44,16 +43,22 @@ struct Options {
     purge_data: bool,
     elevated: bool,
     dir: Option<PathBuf>,
+    user_config_dir: Option<PathBuf>,
 }
 
-fn parse_args() -> Options {
+fn parse_args_from<I, S>(iter: I) -> Options
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
     let mut opts = Options {
         silent: false,
         purge_data: false,
         elevated: false,
         dir: None,
+        user_config_dir: None,
     };
-    let mut args = std::env::args_os().skip(1);
+    let mut args = iter.into_iter().map(Into::into);
     while let Some(a) = args.next() {
         if a == "--silent" {
             opts.silent = true;
@@ -65,9 +70,33 @@ fn parse_args() -> Options {
             if let Some(v) = args.next() {
                 opts.dir = Some(PathBuf::from(v));
             }
+        } else if a == "--user-config-dir" {
+            if let Some(v) = args.next() {
+                opts.user_config_dir = Some(PathBuf::from(v));
+            }
         }
     }
     opts
+}
+
+fn parse_args() -> Options {
+    parse_args_from(std::env::args_os().skip(1))
+}
+
+fn resolve_purge_user_config_dir(
+    explicit: Option<&Path>,
+    env_userprofile: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        let valid_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(".flashdesk"));
+        if valid_name && p.is_absolute() && p.parent().is_some_and(|parent| !parent.as_os_str().is_empty()) {
+            return Some(p.to_path_buf());
+        }
+    }
+    env_userprofile.map(|p| p.join(".flashdesk"))
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -170,20 +199,10 @@ fn stop_and_delete_service() -> Result<()> {
                 let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
                 for _ in 0..30 {
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
-                    let mut needed = 0u32;
-                    if QueryServiceStatusEx(
-                        svc,
-                        SC_STATUS_PROCESS_INFO,
-                        Some(&mut buf),
-                        &mut needed,
-                    )
-                    .is_ok()
+                    if base_common::query_service_current_state(svc.0 as isize)
+                        == Some(SERVICE_STOPPED.0)
                     {
-                        let st = &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
-                        if st.dwCurrentState == SERVICE_STOPPED {
-                            break;
-                        }
+                        break;
                     }
                 }
                 DeleteService(svc).context("DeleteService 失败")?;
@@ -255,14 +274,7 @@ fn terminate_processes_in_dir(install_dir: &Path) {
 }
 
 fn folder_path(csidl: u32) -> Option<PathBuf> {
-    let mut buf = [0u16; 260];
-    let ok = unsafe { SHGetFolderPathW(HWND::default(), csidl as i32, HANDLE::default(), 0, &mut buf) };
-    if ok.is_ok() {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
-    } else {
-        None
-    }
+    base_common::shell_folder_path(csidl)
 }
 
 fn remove_shortcuts() {
@@ -434,6 +446,10 @@ fn main() {
         }
         if purge_data {
             arg_str.push_str(" --purge-data");
+            if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+                let user_cfg = home.join(".flashdesk");
+                arg_str.push_str(&format!(" --user-config-dir \"{}\"", user_cfg.display()));
+            }
         }
         let exe_w = to_wide_null(self_exe.as_os_str());
         let args_w = to_wide_null(OsStr::new(&arg_str));
@@ -471,14 +487,20 @@ fn main() {
     }
 
     terminate_processes_in_dir(&install_dir);
+    if owns_service || is_elevated() {
+        let _ = base_common::remove_direct_firewall_rule();
+    }
     let _ = remove_uninstall_registry(&install_dir, !opts.silent || owns_service);
     if !opts.silent || owns_service {
         remove_shortcuts();
     }
 
     if purge_data {
-        if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-            let _ = std::fs::remove_dir_all(home.join(".flashdesk"));
+        if let Some(user_cfg_dir) = resolve_purge_user_config_dir(
+            opts.user_config_dir.as_deref(),
+            std::env::var_os("USERPROFILE").map(PathBuf::from).as_deref(),
+        ) {
+            let _ = std::fs::remove_dir_all(user_cfg_dir);
         }
         let _ = std::fs::remove_dir_all(SHARED_PROGRAM_DATA_DIR);
     }
@@ -491,6 +513,43 @@ fn main() {
             "FlashDesk 卸载完成",
             "FlashDesk 已成功卸载。",
             MB_OK.0 | MB_ICONINFORMATION.0,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ots_uac_purge_targets_original_user_config_and_rejects_unsafe_paths() {
+        let opts = parse_args_from([
+            "--elevated-uninstall",
+            "--purge-data",
+            "--user-config-dir",
+            r"C:\Users\alice\.flashdesk",
+        ]);
+        assert!(opts.elevated && opts.purge_data);
+        assert_eq!(
+            opts.user_config_dir.as_deref(),
+            Some(Path::new(r"C:\Users\alice\.flashdesk"))
+        );
+
+        let admin_home = Path::new(r"C:\Users\Administrator");
+        // Over-the-shoulder UAC: must target Alice's .flashdesk, NOT Administrator's.
+        assert_eq!(
+            resolve_purge_user_config_dir(opts.user_config_dir.as_deref(), Some(admin_home)),
+            Some(PathBuf::from(r"C:\Users\alice\.flashdesk"))
+        );
+
+        // Unsafe explicit path (not ending with .flashdesk) must be rejected in favor of env fallback.
+        assert_eq!(
+            resolve_purge_user_config_dir(Some(Path::new(r"C:\Windows\System32")), Some(admin_home)),
+            Some(PathBuf::from(r"C:\Users\Administrator\.flashdesk"))
+        );
+        assert_eq!(
+            resolve_purge_user_config_dir(Some(Path::new(r".flashdesk")), Some(admin_home)),
+            Some(PathBuf::from(r"C:\Users\Administrator\.flashdesk"))
         );
     }
 }

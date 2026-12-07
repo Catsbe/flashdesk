@@ -61,6 +61,8 @@ pub struct DxgiSingleCapturer {
     height: u32,
     pipeline: Option<DxgiPipeline>,
     has_first_frame: bool,
+    seeded_black: bool,
+    last_seed_retry: Option<Instant>,
     last_bgra: Vec<u8>,
     start_time: Instant,
     /// Rate limit for the "duplication lost" log line.
@@ -210,6 +212,22 @@ fn on_no_new_frame(
     }
 }
 
+const BLACK_SEED_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn should_retry_black_seed(
+    seeded_black: bool,
+    last_retry: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !seeded_black {
+        return false;
+    }
+    match last_retry {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= BLACK_SEED_RETRY_INTERVAL,
+    }
+}
+
 impl DxgiSingleCapturer {
     /// Duplicates `target` on the calling thread's desktop. In agent mode the thread was attached
     /// to the input desktop by `DesktopBoundCapturer` before anything touched DXGI.
@@ -228,6 +246,8 @@ impl DxgiSingleCapturer {
                 staging,
             }),
             has_first_frame: false,
+            seeded_black: false,
+            last_seed_retry: None,
             last_bgra: Vec::new(),
             start_time: Instant::now(),
             last_lost_report: None,
@@ -238,7 +258,8 @@ impl DxgiSingleCapturer {
     }
 
     /// Fills `last_bgra` for a first picture DXGI has not delivered (see `FIRST_FRAME_GRACE`).
-    fn seed_first_frame(&mut self) {
+    /// Returns `true` if a real GDI snapshot replaced any placeholder frame, `false` if black fallback.
+    fn seed_first_frame(&mut self) -> bool {
         let total = self.width as usize * self.height as usize * 4;
         // Same thread, same desktop. Width and height must both match: a rotated output has the
         // same byte count with swapped sides.
@@ -253,18 +274,21 @@ impl DxgiSingleCapturer {
             g.acquire_bgra()?;
             Ok(std::mem::take(&mut g.last_bgra))
         });
-        match snapshot {
+        let got_real = match snapshot {
             Ok(bgra) if bgra.len() == total => {
                 tracing::info!(
-                    "no DXGI frame from {} after {:?} (display off?); first picture taken with GDI",
+                    "no DXGI frame from {} after {:?} (display off?); picture taken with GDI",
                     self.target.info.name,
                     FIRST_FRAME_GRACE
                 );
                 self.last_bgra = bgra;
+                self.seeded_black = false;
+                self.last_seed_retry = None;
+                true
             }
             other => {
                 tracing::warn!(
-                    "no DXGI frame from {} after {:?} and no usable GDI snapshot ({}); sending a black first picture",
+                    "no DXGI frame from {} after {:?} and no usable GDI snapshot ({}); keeping black fallback",
                     self.target.info.name,
                     FIRST_FRAME_GRACE,
                     match other {
@@ -273,9 +297,13 @@ impl DxgiSingleCapturer {
                     }
                 );
                 self.last_bgra = vec![0; total];
+                self.seeded_black = true;
+                self.last_seed_retry = Some(Instant::now());
+                false
             }
-        }
+        };
         self.has_first_frame = true;
+        got_real
     }
 
     pub fn even_dimensions(&self) -> (u32, u32) {
@@ -291,6 +319,8 @@ impl DxgiSingleCapturer {
         self.pipeline = None;
         self.last_bgra.clear();
         self.has_first_frame = false;
+        self.seeded_black = false;
+        self.last_seed_retry = None;
         if !settle.is_zero() {
             std::thread::sleep(settle);
         }
@@ -464,6 +494,8 @@ impl DxgiSingleCapturer {
         }
 
         self.has_first_frame = true;
+        self.seeded_black = false;
+        self.last_seed_retry = None;
         self.consecutive_losses = 0;
         Ok(AcquireState::Updated)
     }
@@ -471,18 +503,29 @@ impl DxgiSingleCapturer {
     pub fn capture_next(&mut self, timeout_ms: u32, force_frame: bool) -> Result<CaptureOutcome> {
         let content_changed = match self.acquire_bgra(timeout_ms)? {
             AcquireState::Updated => true,
-            AcquireState::Unchanged => match on_no_new_frame(
-                force_frame,
-                self.has_first_frame && !self.last_bgra.is_empty(),
-                self.dupl_created_at.elapsed(),
-            ) {
-                NoNewFrame::Skip => return Ok(CaptureOutcome::Unchanged),
-                NoNewFrame::Repeat => false,
-                NoNewFrame::Seed => {
-                    self.seed_first_frame();
+            AcquireState::Unchanged => {
+                let retried_real = should_retry_black_seed(
+                    self.seeded_black,
+                    self.last_seed_retry,
+                    Instant::now(),
+                ) && self.seed_first_frame();
+                if retried_real {
                     true
+                } else {
+                    match on_no_new_frame(
+                        force_frame,
+                        self.has_first_frame && !self.last_bgra.is_empty(),
+                        self.dupl_created_at.elapsed(),
+                    ) {
+                        NoNewFrame::Skip => return Ok(CaptureOutcome::Unchanged),
+                        NoNewFrame::Repeat => false,
+                        NoNewFrame::Seed => {
+                            let _ = self.seed_first_frame();
+                            true
+                        }
+                    }
                 }
-            },
+            }
             AcquireState::Reacquired => return Ok(CaptureOutcome::Reacquired),
         };
 
@@ -796,7 +839,18 @@ impl SingleCapturer {
 
     fn seed_first_frame(&mut self) {
         if let SingleCapturer::Dxgi(d) = self {
-            d.seed_first_frame();
+            let _ = d.seed_first_frame();
+        }
+    }
+
+    fn retry_black_seed_if_due(&mut self, now: Instant) -> bool {
+        match self {
+            SingleCapturer::Dxgi(d)
+                if should_retry_black_seed(d.seeded_black, d.last_seed_retry, now) =>
+            {
+                d.seed_first_frame()
+            }
+            _ => false,
         }
     }
 
@@ -1018,7 +1072,19 @@ impl CompositeCapturer {
             self.created_at.elapsed(),
         ) {
             CompositeDecision::Reacquired => return Ok(CaptureOutcome::Reacquired),
-            CompositeDecision::Skip => return Ok(CaptureOutcome::Unchanged),
+            CompositeDecision::Skip => {
+                let now = Instant::now();
+                let mut recovered = false;
+                for cap in &mut self.capturers {
+                    if cap.retry_black_seed_if_due(now) {
+                        recovered = true;
+                    }
+                }
+                if !recovered {
+                    return Ok(CaptureOutcome::Unchanged);
+                }
+                true
+            }
             CompositeDecision::Seed => {
                 for cap in &mut self.capturers {
                     if !cap.has_picture() {
@@ -1027,7 +1093,16 @@ impl CompositeCapturer {
                 }
                 true
             }
-            CompositeDecision::Repeat => false,
+            CompositeDecision::Repeat => {
+                let now = Instant::now();
+                let mut recovered = false;
+                for cap in &mut self.capturers {
+                    if cap.retry_black_seed_if_due(now) {
+                        recovered = true;
+                    }
+                }
+                recovered
+            }
             CompositeDecision::Present => true,
         };
 
@@ -1320,5 +1395,22 @@ mod tests {
             decide_composite_outcome(true, false, false, true, short),
             CompositeDecision::Present
         );
+    }
+
+    #[test]
+    fn black_seed_retries_after_interval_until_real_picture() {
+        let t0 = std::time::Instant::now();
+        assert!(!should_retry_black_seed(false, None, t0));
+        assert!(should_retry_black_seed(true, None, t0));
+        assert!(!should_retry_black_seed(
+            true,
+            Some(t0),
+            t0 + std::time::Duration::from_millis(500)
+        ));
+        assert!(should_retry_black_seed(
+            true,
+            Some(t0),
+            t0 + BLACK_SEED_RETRY_INTERVAL
+        ));
     }
 }

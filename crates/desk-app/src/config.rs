@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use protocol::auth::{DeviceBundle, RelayNodeConfig, RelayNodeRole, RevocationCommand, RootKeypair};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -317,9 +318,14 @@ impl AppConfig {
     }
 
     /// Checks whether a running SYSTEM service loaded with `svc` shares this GUI config's
-    /// incoming switch, device identity / root CA, and active relay address.
+    /// incoming switch, device identity / root CA, active relay address, direct port,
+    /// headless VDD switch, and revoked device set.
     pub fn service_config_matches(&self, svc: &AppConfig) -> bool {
-        if self.allow_incoming != svc.allow_incoming {
+        if self.allow_incoming != svc.allow_incoming
+            || self.direct_listen_port != svc.direct_listen_port
+            || self.auto_vdd_on_headless != svc.auto_vdd_on_headless
+            || !same_uuid_set(&self.revoked_device_ids, &svc.revoked_device_ids)
+        {
             return false;
         }
         let (Some(gb), Some(sb)) = (&self.bundle, &svc.bundle) else {
@@ -353,6 +359,12 @@ pub fn default_hostname() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Windows-PC".into())
+}
+
+fn same_uuid_set(a: &[Uuid], b: &[Uuid]) -> bool {
+    let set_a: HashSet<Uuid> = a.iter().copied().collect();
+    let set_b: HashSet<Uuid> = b.iter().copied().collect();
+    set_a == set_b
 }
 
 #[cfg(test)]
@@ -410,6 +422,37 @@ mod tests {
         let no_bundle = AppConfig::default();
         assert!(!base.service_config_matches(&no_bundle));
         assert!(!no_bundle.service_config_matches(&base));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_config_matches_checks_revoked_port_and_vdd() {
+        let (cfg_path, dir) = temp_cfg_path("svc-match-extra");
+        let mut base = sample_config(&cfg_path);
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        base.revoked_device_ids = vec![id1, id2];
+
+        // Order-insensitive / deduplicated match on revoked_device_ids.
+        let mut reordered = base.clone();
+        reordered.revoked_device_ids = vec![id2, id1, id2];
+        assert!(base.service_config_matches(&reordered));
+
+        // Added or removed revocation -> out of sync.
+        let mut diff_revoked = base.clone();
+        diff_revoked.revoked_device_ids.push(Uuid::new_v4());
+        assert!(!base.service_config_matches(&diff_revoked));
+
+        // Different direct_listen_port -> out of sync.
+        let mut diff_direct_port = base.clone();
+        diff_direct_port.direct_listen_port = 29444;
+        assert!(!base.service_config_matches(&diff_direct_port));
+
+        // Different auto_vdd_on_headless -> out of sync.
+        let mut diff_vdd = base.clone();
+        diff_vdd.auto_vdd_on_headless = !base.auto_vdd_on_headless;
+        assert!(!base.service_config_matches(&diff_vdd));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -631,35 +631,47 @@ pub fn apply_staged_for_gui(install_dir: &Path, art: &StagedArtifact) -> Result<
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let args_w: Vec<u16> = OsStr::new(&args).encode_wide().chain(Some(0)).collect();
-    let ret = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR(args_w.as_ptr()),
-            PCWSTR::null(),
-            SW_HIDE,
-        )
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND::default(),
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(args_w.as_ptr()),
+        lpDirectory: PCWSTR::null(),
+        nShow: SW_HIDE.0,
+        ..Default::default()
     };
-    if (ret.0 as isize) <= 32 {
-        anyhow::bail!("提权应用更新被取消或失败 (code={})", ret.0 as isize);
+    unsafe {
+        ShellExecuteExW(&mut sei).context("提权应用更新被取消或启动失败")?;
     }
-    // Wait up to 8s for elevated child to update state.json.
+    if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {
+        let mut exit_code = 1u32;
+        let wait_res = unsafe {
+            let w = WaitForSingleObject(sei.hProcess, 120_000);
+            let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+            let _ = CloseHandle(sei.hProcess);
+            w
+        };
+        crate::service::install::interpret_elevated_exit_code(wait_res.0, exit_code)?;
+    }
     let state_path = install_dir.join(STATE_FILE_NAME);
-    for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(200));
-        if let Some(st) = read_json_opt::<InstallState>(&state_path) {
-            if st.active_version == art.version {
-                return Ok(());
-            }
+    if let Some(st) = read_json_opt::<InstallState>(&state_path) {
+        if st.active_version == art.version {
+            return Ok(());
         }
     }
-    anyhow::bail!("等待提权应用更新完成超时");
+    anyhow::bail!(
+        "提权更新已退出，但 state.json 未切换到目标版本 {}，详情见日志: {}",
+        art.version,
+        crate::service::install::ELEVATED_CLI_LOG_PATH
+    );
 }
 
 pub fn write_ipc_check_now() -> Result<()> {

@@ -38,11 +38,11 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-    CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW, SC_ACTION,
-    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO,
-    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
-    SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    CreateServiceW, OpenSCManagerW, OpenServiceW, StartServiceW, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_STATUS, SERVICE_STOPPED,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
@@ -50,7 +50,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SHChangeNotify, SHGetFolderPathW, ShellExecuteExW, ShellLink,
+    IShellLinkW, SHChangeNotify, ShellExecuteExW, ShellLink,
     CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS, CSIDL_DESKTOPDIRECTORY, CSIDL_PROGRAMS,
     SEE_MASK_NOCLOSEPROCESS, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHELLEXECUTEINFOW,
 };
@@ -192,15 +192,9 @@ fn stop_existing_service_if_any() -> Result<()> {
         let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
         for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
-            let mut needed = 0u32;
-            if QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed)
-                .is_ok()
+            if base_common::query_service_current_state(svc.0 as isize) == Some(SERVICE_STOPPED.0)
             {
-                let st = &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
-                if st.dwCurrentState == SERVICE_STOPPED {
-                    break;
-                }
+                break;
             }
         }
     }
@@ -399,15 +393,7 @@ fn migrate_shared_config_if_needed(source_cfg: Option<&Path>) {
 }
 
 fn folder_path(csidl: u32) -> Option<PathBuf> {
-    let mut buf = [0u16; 260];
-    let ok =
-        unsafe { SHGetFolderPathW(HWND::default(), csidl as i32, HANDLE::default(), 0, &mut buf) };
-    if ok.is_ok() {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
-    } else {
-        None
-    }
+    base_common::shell_folder_path(csidl)
 }
 
 fn create_shortcut_sta(launcher: &Path, install_dir: &Path, elevated: bool) -> Result<()> {
@@ -665,7 +651,17 @@ fn perform_install(
         std::fs::create_dir_all(SHARED_PROGRAM_DATA_DIR)?;
         let _ = ensure_ipc_dir_writable(Path::new(UPDATE_IPC_DIR));
         migrate_shared_config_if_needed(cfg.source_config.as_deref());
+        if Path::new(SHARED_CONFIG_PATH).is_file() {
+            let _ = base_common::ensure_shared_config_writable(Path::new(SHARED_CONFIG_PATH));
+        }
         install_and_start_base_service(&svc_exe)?;
+    }
+
+    if is_elevated() {
+        let port = base_common::read_direct_listen_port_from_config(Path::new(SHARED_CONFIG_PATH));
+        if let Err(e) = base_common::ensure_direct_firewall_rule(port) {
+            eprintln!("warn: ensure firewall rule for port {port} failed: {e:#}");
+        }
     }
 
     if cfg.create_shortcuts {

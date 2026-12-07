@@ -23,6 +23,15 @@ use windows::Win32::Security::{
     LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
     TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
+
+mod imp_ffi {
+    use windows::Win32::Foundation::{BOOL, HANDLE};
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn ImpersonateLoggedOnUser(hToken: HANDLE) -> BOOL;
+        pub fn RevertToSelf() -> BOOL;
+    }
+}
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Diagnostics::Debug::{
@@ -188,6 +197,10 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 }
 
 pub fn scan_local_dir_tree(root: &Path) -> Result<LocalDirTree> {
+    with_user_impersonation_if_needed(root, || scan_local_dir_tree_inner(root))
+}
+
+fn scan_local_dir_tree_inner(root: &Path) -> Result<LocalDirTree> {
     let root_str = root.to_string_lossy();
     anyhow::ensure!(
         !is_windows_drive_root(&root_str),
@@ -412,7 +425,7 @@ fn is_token_local_system(token: HANDLE) -> bool {
     }
 }
 
-fn is_running_as_local_system() -> bool {
+pub(crate) fn is_running_as_local_system() -> bool {
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
@@ -647,6 +660,93 @@ fn format_drive_label(letter: char, drive_type: u32, volume_name: Option<&str>) 
     format!("{prefix} ({letter}:)")
 }
 
+fn drive_letter_of_path(path: &Path) -> Option<char> {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(&raw);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_uppercase() as char)
+    } else {
+        None
+    }
+}
+
+fn drive_needs_user_impersonation(path: &Path, system_drive_mask: u32) -> bool {
+    let Some(letter) = drive_letter_of_path(path) else {
+        return false;
+    };
+    let idx = (letter as u8).saturating_sub(b'A');
+    if idx >= 26 {
+        return false;
+    }
+    (system_drive_mask & (1u32 << idx)) == 0
+}
+
+pub(crate) fn is_public_desktop_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let trimmed = norm
+        .strip_prefix(r"\\?\")
+        .or_else(|| norm.strip_prefix(r"\\.\"))
+        .unwrap_or(&norm);
+    let after_drive = if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    after_drive == r"\users\public\desktop" || after_drive.starts_with(r"\users\public\desktop\")
+}
+
+struct ImpersonationGuard {
+    active: bool,
+}
+
+impl ImpersonationGuard {
+    fn enter(token: &OwnedHandle) -> Result<Self> {
+        let ok = unsafe { imp_ffi::ImpersonateLoggedOnUser(token.0) };
+        if !ok.as_bool() {
+            return Err(std::io::Error::last_os_error()).context("ImpersonateLoggedOnUser 失败");
+        }
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = imp_ffi::RevertToSelf();
+            }
+            self.active = false;
+        }
+    }
+}
+
+/// Temporarily impersonates the active console user's logon token when `--agent` (LocalSystem)
+/// accesses a drive letter absent from SYSTEM's DOS device mask (such as user-mapped SMB drives).
+pub(crate) fn with_user_impersonation_if_needed<T, F>(path: &Path, f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    if is_running_as_local_system() {
+        let sys_mask = unsafe { GetLogicalDrives() };
+        if drive_needs_user_impersonation(path, sys_mask) {
+            if let Some(token) = acquire_interactive_user_token() {
+                let guard = ImpersonationGuard::enter(&token)?;
+                let res = f();
+                drop(guard);
+                return res;
+            }
+        }
+    }
+    f()
+}
+
 fn enumerate_drives() -> Vec<FileEntry> {
     let _err_guard = ErrorModeGuard::suppress_critical_errors();
     let mask = unsafe { GetLogicalDrives() };
@@ -680,6 +780,37 @@ fn enumerate_drives() -> Vec<FileEntry> {
             modified_unix: 0,
         });
     }
+
+    // User-mapped network drives live in the interactive user's logon session DOS device namespace.
+    // Impersonate briefly to discover drive letters missing from LocalSystem's mask.
+    if is_running_as_local_system() {
+        if let Some(token) = acquire_interactive_user_token() {
+            if let Ok(_guard) = ImpersonationGuard::enter(&token) {
+                let user_mask = unsafe { GetLogicalDrives() };
+                let extra_mask = user_mask & !mask;
+                for bit in 0..26u32 {
+                    if (extra_mask & (1 << bit)) == 0 {
+                        continue;
+                    }
+                    let letter = (b'A' + bit as u8) as char;
+                    let root = format!("{letter}:\\");
+                    let root_w = to_wide_null(&root);
+                    let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) };
+                    if matches!(drive_type, 0 | 1) {
+                        continue;
+                    }
+                    entries.push(FileEntry {
+                        name: format_drive_label(letter, drive_type, None),
+                        path: root,
+                        is_dir: true,
+                        size: 0,
+                        modified_unix: 0,
+                    });
+                }
+            }
+        }
+    }
+
     entries
 }
 
@@ -745,6 +876,10 @@ pub fn list_local_dir(path: &str) -> Result<Vec<FileEntry>> {
     }
 
     let dir_path = Path::new(trimmed);
+    with_user_impersonation_if_needed(dir_path, || list_local_dir_inner(dir_path))
+}
+
+fn list_local_dir_inner(dir_path: &Path) -> Result<Vec<FileEntry>> {
     let mut dirs_vec = Vec::new();
     let mut files_vec = Vec::new();
 
@@ -2026,6 +2161,51 @@ mod tests {
             host_task.abort();
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[test]
+    fn drive_needs_user_impersonation_detects_user_only_mapped_drives() {
+        // System sees C: (bit 2) and D: (bit 3).
+        let sys_mask = (1u32 << 2) | (1u32 << 3);
+        assert!(!drive_needs_user_impersonation(
+            Path::new(r"C:\Windows\System32"),
+            sys_mask
+        ));
+        assert!(!drive_needs_user_impersonation(
+            Path::new(r"d:/projects/flashdesk"),
+            sys_mask
+        ));
+        assert!(drive_needs_user_impersonation(
+            Path::new(r"Z:\shared\docs"),
+            sys_mask
+        ));
+        assert!(drive_needs_user_impersonation(
+            Path::new(r"\\?\z:\shared\docs"),
+            sys_mask
+        ));
+        assert!(!drive_needs_user_impersonation(
+            Path::new("relative/path.txt"),
+            sys_mask
+        ));
+    }
+
+    #[test]
+    fn public_desktop_path_detection_handles_case_and_slashes() {
+        assert!(is_public_desktop_path(Path::new(
+            r"C:\Users\Public\Desktop\report.pdf"
+        )));
+        assert!(is_public_desktop_path(Path::new(
+            r"c:/users/public/desktop/sub/a.txt"
+        )));
+        assert!(is_public_desktop_path(Path::new(
+            r"\\?\D:\Users\Public\Desktop"
+        )));
+        assert!(!is_public_desktop_path(Path::new(
+            r"C:\Users\Public\DesktopBackup\report.pdf"
+        )));
+        assert!(!is_public_desktop_path(Path::new(
+            r"C:\Users\alice\Desktop\report.pdf"
+        )));
     }
 
     use std::sync::{Arc, Mutex};

@@ -46,6 +46,10 @@ pub const SVC_EXE_NAME: &str = "flashdesk-svc.exe";
 pub const UNINSTALL_EXE_NAME: &str = "flashdesk-uninstall.exe";
 pub const STATE_FILE_NAME: &str = "state.json";
 pub const SWITCH_REQUEST_REL: &str = r"updates\switch_request.json";
+pub const DEFAULT_DIRECT_PORT: u16 = 19444;
+pub const FIREWALL_RULE_NAME: &str = "FlashDesk Direct TCP";
+pub const SHARED_CONFIG_WRITABLE_SDDL: &str = "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;IU)";
+pub const PUBLIC_UPLOAD_FILE_SDDL: &str = "D:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;IU)";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CandidateState {
@@ -533,6 +537,248 @@ pub fn grant_interactive_user_service_control(service_name: &str) -> anyhow::Res
         let _ = service_name;
     }
     Ok(())
+}
+
+/// Grants Interactive Users (`IU`) read/write/delete access to `C:\ProgramData\FlashDesk\config.json`
+/// while preserving full SYSTEM and Administrators control.
+pub fn ensure_shared_config_writable(path: &Path) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        apply_sddl_dacl(
+            path.as_os_str(),
+            windows::Win32::Security::Authorization::SE_FILE_OBJECT,
+            SHARED_CONFIG_WRITABLE_SDDL,
+        )?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Grants Interactive Users (`IU`) modify/delete access to a file written by SYSTEM into
+/// `C:\Users\Public\Desktop` so the desktop user can delete or move it without elevation.
+pub fn grant_interactive_user_file_modify(path: &Path) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        apply_sddl_dacl(
+            path.as_os_str(),
+            windows::Win32::Security::Authorization::SE_FILE_OBJECT,
+            PUBLIC_UPLOAD_FILE_SDDL,
+        )?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Reads `direct_listen_port` from a FlashDesk JSON config, falling back to [`DEFAULT_DIRECT_PORT`].
+pub fn read_direct_listen_port_from_config(cfg_path: &Path) -> u16 {
+    let Ok(text) = std::fs::read_to_string(cfg_path) else {
+        return DEFAULT_DIRECT_PORT;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return DEFAULT_DIRECT_PORT;
+    };
+    val.get("direct_listen_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_DIRECT_PORT)
+}
+
+pub fn build_firewall_set_args(rule_name: &str, port: u16) -> Vec<String> {
+    vec![
+        "advfirewall".into(),
+        "firewall".into(),
+        "set".into(),
+        "rule".into(),
+        format!("name={rule_name}"),
+        "new".into(),
+        format!("localport={port}"),
+        "action=allow".into(),
+        "enable=yes".into(),
+        "profile=any".into(),
+    ]
+}
+
+pub fn build_firewall_add_args(rule_name: &str, port: u16) -> Vec<String> {
+    vec![
+        "advfirewall".into(),
+        "firewall".into(),
+        "add".into(),
+        "rule".into(),
+        format!("name={rule_name}"),
+        "dir=in".into(),
+        "action=allow".into(),
+        "protocol=TCP".into(),
+        format!("localport={port}"),
+        "profile=any".into(),
+        "enable=yes".into(),
+    ]
+}
+
+pub fn build_firewall_delete_args(rule_name: &str) -> Vec<String> {
+    vec![
+        "advfirewall".into(),
+        "firewall".into(),
+        "delete".into(),
+        "rule".into(),
+        format!("name={rule_name}"),
+    ]
+}
+
+#[cfg(windows)]
+fn run_netsh(args: &[String]) -> anyhow::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("netsh")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    Ok(out)
+}
+
+/// Ensures a Windows Firewall inbound TCP rule named [`FIREWALL_RULE_NAME`] allows `port`.
+/// Updates the existing rule in place so OTA version slot changes never break LAN direct connect.
+pub fn ensure_direct_firewall_rule(port: u16) -> anyhow::Result<()> {
+    if port == 0 {
+        anyhow::bail!("invalid direct listen port 0");
+    }
+    #[cfg(windows)]
+    {
+        let set_args = build_firewall_set_args(FIREWALL_RULE_NAME, port);
+        let set_out = run_netsh(&set_args)?;
+        if set_out.status.success() {
+            return Ok(());
+        }
+        let add_args = build_firewall_add_args(FIREWALL_RULE_NAME, port);
+        let add_out = run_netsh(&add_args)?;
+        if add_out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        let stdout = String::from_utf8_lossy(&add_out.stdout);
+        anyhow::bail!(
+            "netsh add firewall rule failed ({}): {} {}",
+            add_out.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Ok(())
+    }
+}
+
+/// Removes the FlashDesk port-based firewall rule during uninstall.
+pub fn remove_direct_firewall_rule() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let del_args = build_firewall_delete_args(FIREWALL_RULE_NAME);
+        let out = run_netsh(&del_args)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        anyhow::bail!(
+            "netsh delete firewall rule failed ({}): {} {}",
+            out.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+/// Raw `QueryServiceStatusEx(..., SC_STATUS_PROCESS_INFO, ...)` returning `dwCurrentState`.
+/// Avoids the `windows 0.58` wrapper which passes a read-only pointer to an OS write buffer.
+#[cfg(windows)]
+pub fn query_service_current_state(service_handle_raw: isize) -> Option<u32> {
+    if service_handle_raw == 0 {
+        return None;
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct RawServiceStatusProcess {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+        dw_process_id: u32,
+        dw_service_flags: u32,
+    }
+    const _: () = assert!(std::mem::size_of::<RawServiceStatusProcess>() == 36);
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        #[link_name = "QueryServiceStatusEx"]
+        fn raw_query_service_status_ex(
+            service: *mut std::ffi::c_void,
+            info_level: u32,
+            buffer: *mut u8,
+            buffer_size: u32,
+            bytes_needed: *mut u32,
+        ) -> i32;
+    }
+
+    let mut st = RawServiceStatusProcess::default();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        raw_query_service_status_ex(
+            service_handle_raw as *mut std::ffi::c_void,
+            0, // SC_STATUS_PROCESS_INFO
+            (&mut st as *mut RawServiceStatusProcess).cast(),
+            std::mem::size_of::<RawServiceStatusProcess>() as u32,
+            &mut needed,
+        )
+    };
+    (ok != 0).then_some(st.dw_current_state)
+}
+
+/// Raw `SHGetFolderPathW` with `*mut u16` destination buffer (avoids `windows 0.58` `as_ptr` UB).
+#[cfg(windows)]
+pub fn shell_folder_path(csidl: u32) -> Option<PathBuf> {
+    #[link(name = "shell32")]
+    extern "system" {
+        #[link_name = "SHGetFolderPathW"]
+        fn raw_sh_get_folder_path_w(
+            hwnd: *mut std::ffi::c_void,
+            csidl: i32,
+            token: *mut std::ffi::c_void,
+            flags: u32,
+            psz_path: *mut u16,
+        ) -> i32;
+    }
+
+    let mut buf = [0u16; 260];
+    let hr = unsafe {
+        raw_sh_get_folder_path_w(
+            std::ptr::null_mut(),
+            csidl as i32,
+            std::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr(),
+        )
+    };
+    if hr == 0 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    } else {
+        None
+    }
 }
 
 /// Validates a relative path from `SwitchRequest::staged_exe_rel` stays strictly inside `updates/staging`.
@@ -1143,5 +1389,119 @@ mod tests {
             decide_console_agent_action(u32::MAX, false, u32::MAX, false),
             ConsoleSessionAction::WaitForSession
         );
+    }
+
+    #[test]
+    fn firewall_args_and_config_port_parsing() {
+        let set_args = build_firewall_set_args(FIREWALL_RULE_NAME, 19444);
+        assert_eq!(
+            set_args,
+            vec![
+                "advfirewall",
+                "firewall",
+                "set",
+                "rule",
+                "name=FlashDesk Direct TCP",
+                "new",
+                "localport=19444",
+                "action=allow",
+                "enable=yes",
+                "profile=any",
+            ]
+        );
+        let add_args = build_firewall_add_args(FIREWALL_RULE_NAME, 29555);
+        assert_eq!(
+            add_args,
+            vec![
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=FlashDesk Direct TCP",
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                "localport=29555",
+                "profile=any",
+                "enable=yes",
+            ]
+        );
+        assert_eq!(
+            build_firewall_delete_args(FIREWALL_RULE_NAME),
+            vec![
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=FlashDesk Direct TCP",
+            ]
+        );
+
+        let root = temp_dir("fw-port");
+        let missing = root.join("missing.json");
+        assert_eq!(read_direct_listen_port_from_config(&missing), DEFAULT_DIRECT_PORT);
+
+        let custom = root.join("custom.json");
+        std::fs::write(&custom, r#"{"direct_listen_port": 24444}"#).unwrap();
+        assert_eq!(read_direct_listen_port_from_config(&custom), 24444);
+
+        let invalid = root.join("invalid.json");
+        std::fs::write(&invalid, r#"{"direct_listen_port": 0}"#).unwrap();
+        assert_eq!(read_direct_listen_port_from_config(&invalid), DEFAULT_DIRECT_PORT);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_shell_folder_path_and_service_state_read_back() {
+        const CSIDL_COMMON_DESKTOPDIRECTORY: u32 = 0x0019;
+        let desktop = shell_folder_path(CSIDL_COMMON_DESKTOPDIRECTORY)
+            .expect("SHGetFolderPathW(CSIDL_COMMON_DESKTOPDIRECTORY) should succeed");
+        assert!(desktop.is_dir(), "expected dir at {}", desktop.display());
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenSCManagerW(
+                machine: *const u16,
+                database: *const u16,
+                access: u32,
+            ) -> *mut std::ffi::c_void;
+            fn OpenServiceW(
+                scm: *mut std::ffi::c_void,
+                name: *const u16,
+                access: u32,
+            ) -> *mut std::ffi::c_void;
+            fn CloseServiceHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        const SC_MANAGER_CONNECT: u32 = 0x0001;
+        const SERVICE_QUERY_STATUS: u32 = 0x0004;
+        const SERVICE_RUNNING: u32 = 4;
+
+        let svc_w: Vec<u16> = "EventLog".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+            assert!(!scm.is_null(), "OpenSCManagerW failed");
+            let svc = OpenServiceW(scm, svc_w.as_ptr(), SERVICE_QUERY_STATUS);
+            assert!(!svc.is_null(), "OpenServiceW(EventLog) failed");
+            let state = query_service_current_state(svc as isize);
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            assert_eq!(state, Some(SERVICE_RUNNING));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_config_and_public_file_sddl_apply_to_temp_file() {
+        let root = temp_dir("acl-files");
+        let cfg_file = root.join("config.json");
+        std::fs::write(&cfg_file, "{}").unwrap();
+        ensure_shared_config_writable(&cfg_file).expect("ensure_shared_config_writable");
+
+        let pub_file = root.join("uploaded.txt");
+        std::fs::write(&pub_file, b"hello").unwrap();
+        grant_interactive_user_file_modify(&pub_file).expect("grant_interactive_user_file_modify");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

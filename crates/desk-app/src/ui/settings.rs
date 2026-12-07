@@ -1,8 +1,10 @@
 use crate::config::{default_hostname, AppConfig};
 use crate::net::relay_client::RelayCommand;
 use crate::net::RelayStatus;
-use crate::service::install::{launch_elevated_service_cmd, ServiceState};
-use crate::ui::home::{default_relays, install_service, service_summary, sync_service_config};
+use crate::service::install::ServiceState;
+use crate::ui::home::{
+    default_relays, service_summary, try_sync_service_config_local, ElevatedServiceAction,
+};
 use crate::ui::sysinfo::SysStatus;
 use crate::ui::theme::{self, c, Kind, Toast, Tone};
 use crate::vdd::{handle_vdd_request, open_url, MTT_VDD_DOWNLOAD_URL, PARSEC_VDD_DOWNLOAD_URL};
@@ -60,6 +62,7 @@ fn toast(ui: &egui::Ui, state: &mut SettingsState, tone: Tone, text: impl Into<S
 pub struct SettingsOutcome {
     pub config_changed: bool,
     pub check_update: bool,
+    pub elevated_action: Option<ElevatedServiceAction>,
 }
 
 /// Returns true when the config changed and must be saved / pushed to the relay manager.
@@ -79,6 +82,7 @@ pub fn render_settings(
 ) -> SettingsOutcome {
     let mut changed = false;
     let mut check_update = false;
+    let mut elevated_action = None;
     let mut conf = cfg.lock().unwrap();
     let st = relay_status.lock().unwrap().clone();
 
@@ -88,7 +92,15 @@ pub fn render_settings(
     theme::gap(ui);
     stream_card(ui, &mut conf, &mut changed);
     theme::gap(ui);
-    unattended_card(ui, state, cfg_path, &mut conf, sys, &mut changed);
+    unattended_card(
+        ui,
+        state,
+        cfg_path,
+        &mut conf,
+        sys,
+        &mut changed,
+        &mut elevated_action,
+    );
     theme::gap(ui);
     update_card(ui, &conf, sys, update_checking, effective_update, &mut check_update);
     theme::gap(ui);
@@ -98,6 +110,7 @@ pub fn render_settings(
     SettingsOutcome {
         config_changed: changed,
         check_update,
+        elevated_action,
     }
 }
 
@@ -594,6 +607,7 @@ fn unattended_card(
     conf: &mut AppConfig,
     sys: &SysStatus,
     changed: &mut bool,
+    elevated_action: &mut Option<ElevatedServiceAction>,
 ) {
     theme::card(ui, |ui| {
         theme::card_header(
@@ -612,26 +626,31 @@ fn unattended_card(
         theme::form_row(ui, "", |ui| {
             if sys.service == ServiceState::Stopped {
                 if theme::small_button(ui, "启动服务", Kind::Primary).clicked() {
-                    match crate::service::install::start_service_for_ui() {
-                        Ok(()) => toast(ui, state, Tone::Ok, "已启动系统服务"),
-                        Err(e) => toast(ui, state, Tone::Danger, format!("启动失败：{e}")),
+                    match crate::service::install::try_start_service_direct() {
+                        crate::service::install::DirectServiceControl::Ok
+                        | crate::service::install::DirectServiceControl::AlreadyInState => {
+                            toast(ui, state, Tone::Ok, "已启动系统服务");
+                        }
+                        crate::service::install::DirectServiceControl::AccessDenied => {
+                            *elevated_action = Some(ElevatedServiceAction::StartService);
+                        }
+                        crate::service::install::DirectServiceControl::NotInstalled => {
+                            toast(ui, state, Tone::Danger, "启动失败：系统服务尚未安装");
+                        }
+                        crate::service::install::DirectServiceControl::Failed(e) => {
+                            toast(ui, state, Tone::Danger, format!("启动失败：{e}"));
+                        }
                     }
                 }
                 if theme::small_button(ui, "卸载服务", Kind::Danger).clicked() {
-                    match launch_elevated_service_cmd("--uninstall-service") {
-                        Ok(()) => toast(ui, state, Tone::Info, "已请求卸载系统服务"),
-                        Err(e) => toast(ui, state, Tone::Danger, format!("卸载失败：{e}")),
-                    }
+                    *elevated_action = Some(ElevatedServiceAction::UninstallService);
                 }
             } else if sys.service != ServiceState::Running {
                 if theme::small_button(ui, "安装并启动服务", Kind::Primary)
                     .on_hover_text("需要管理员权限 (UAC)")
                     .clicked()
                 {
-                    match install_service(cfg_path, conf) {
-                        Ok(()) => toast(ui, state, Tone::Info, "已请求安装并启动 FlashDeskService（请在 UAC 弹窗中确认）"),
-                        Err(e) => toast(ui, state, Tone::Danger, format!("安装失败：{e}")),
-                    }
+                    *elevated_action = Some(ElevatedServiceAction::InstallService);
                 }
             } else {
                 let sync_kind = if sys.service_config_synced {
@@ -643,16 +662,14 @@ fn unattended_card(
                     .on_hover_text("把当前配置写入 C:\\ProgramData\\FlashDesk\\config.json，3 秒内生效")
                     .clicked()
                 {
-                    match sync_service_config(cfg_path, conf) {
-                        Ok(()) => toast(ui, state, Tone::Ok, "已同步最新配置到系统服务（3 秒内生效）"),
-                        Err(e) => toast(ui, state, Tone::Danger, format!("同步失败：{e}")),
+                    if try_sync_service_config_local(cfg_path, conf) {
+                        toast(ui, state, Tone::Ok, "已同步最新配置到系统服务（3 秒内生效）");
+                    } else {
+                        *elevated_action = Some(ElevatedServiceAction::SyncServiceConfig);
                     }
                 }
                 if theme::small_button(ui, "停止并卸载", Kind::Danger).clicked() {
-                    match launch_elevated_service_cmd("--uninstall-service") {
-                        Ok(()) => toast(ui, state, Tone::Info, "已请求停止并卸载系统服务"),
-                        Err(e) => toast(ui, state, Tone::Danger, format!("卸载失败：{e}")),
-                    }
+                    *elevated_action = Some(ElevatedServiceAction::UninstallService);
                 }
             }
         });

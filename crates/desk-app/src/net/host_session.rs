@@ -333,6 +333,20 @@ pub async fn run_host_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static
             let mut injector = HostInputState::new(agent_mode);
             let mut failure_tracker = InputFailureTracker::new(agent_mode);
             while let Ok((ev, target_mon)) = input_rx.recv() {
+                if matches!(ev, InputEvent::SendSas) {
+                    let sas_err = if agent_mode {
+                        crate::service::desktop::send_sas_ctrl_alt_del()
+                            .err()
+                            .map(|e| format!("{e:#}"))
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = sas_notice_for_host(agent_mode, sas_err.as_deref()) {
+                        tracing::warn!("SAS request notice: {msg}");
+                        let _ = input_ctrl_tx.try_send(ControlMsg::Notice(msg.into()));
+                    }
+                    continue;
+                }
                 let ok = injector.inject(&ev, target_mon.as_ref());
                 if let Some(msg) = failure_tracker.record_at(ok, Instant::now()) {
                     tracing::warn!("input injection blocked repeatedly: {msg}");
@@ -639,6 +653,16 @@ fn apply_resolution_cap(raw: RawFrame, cap: (u32, u32)) -> RawFrame {
 fn bitrate_differs(target_kbps: u32, cur_kbps: u32) -> bool {
     let (t, c) = (target_kbps as f64, cur_kbps.max(1) as f64);
     (t - c).abs() / c >= BITRATE_CHANGE_MIN_FRAC
+}
+
+fn sas_notice_for_host(agent_mode: bool, err: Option<&str>) -> Option<String> {
+    if !agent_mode {
+        return Some(
+            "被控端未以系统服务（SYSTEM）模式运行，无法发送 Ctrl+Alt+Del (SAS)；请在被控端设置中安装并启用后台服务。"
+                .to_string(),
+        );
+    }
+    err.map(|e| format!("发送 Ctrl+Alt+Del (SAS) 失败：{e}"))
 }
 
 const INPUT_WARN_COOLDOWN: Duration = Duration::from_secs(15);
@@ -1253,6 +1277,20 @@ mod tests {
             .record_at(false, t0 + Duration::from_millis(260))
             .expect("non-agent sustained block must warn UIPI");
         assert!(uipi_msg.contains("UIPI"));
+    }
+
+    #[test]
+    fn sas_notice_warns_viewer_in_non_service_mode_and_on_error() {
+        let non_agent = sas_notice_for_host(false, None)
+            .expect("non-service mode must warn viewer when SAS is requested");
+        assert!(non_agent.contains("Ctrl+Alt+Del"));
+        assert!(non_agent.contains("系统服务"));
+
+        assert!(sas_notice_for_host(true, None).is_none());
+
+        let err_notice = sas_notice_for_host(true, Some("SendSAS denied"))
+            .expect("SAS error in service mode must warn viewer");
+        assert!(err_notice.contains("SendSAS denied"));
     }
 }
 

@@ -210,6 +210,18 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     );
 
     let _ = ensure_ipc_dir_writable(Path::new(UPDATE_IPC_DIR));
+    if cfg_path.is_file() {
+        if let Err(e) = base_common::ensure_shared_config_writable(&cfg_path) {
+            log_warn!(
+                "failed to grant interactive user write access on {}: {e:#}",
+                cfg_path.display()
+            );
+        }
+    }
+    let fw_port = base_common::read_direct_listen_port_from_config(&cfg_path);
+    if let Err(e) = base_common::ensure_direct_firewall_rule(fw_port) {
+        log_warn!("failed to ensure direct firewall rule on port {fw_port}: {e:#}");
+    }
     supervisor_loop(&install_dir, &cfg_path);
 
     log_info!("flashdesk-svc stopping");
@@ -565,6 +577,13 @@ fn supervisor_loop(install_dir: &Path, cfg_path: &Path) {
                                 let _ = std::fs::remove_file(&staged_abs);
                                 crash_count = 0;
                                 spawn_failures = 0;
+                                let fw_port =
+                                    base_common::read_direct_listen_port_from_config(cfg_path);
+                                if let Err(e) = base_common::ensure_direct_firewall_rule(fw_port) {
+                                    log_warn!(
+                                        "failed to refresh direct firewall rule on port {fw_port}: {e:#}"
+                                    );
+                                }
                             }
                             Err(e) => {
                                 log_error!("failed to deploy staged core v{target_ver}: {e}");

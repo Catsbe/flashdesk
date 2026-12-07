@@ -9,7 +9,7 @@ use crate::net::viewer_session::{
 };
 use crate::net::RelayStatus;
 use crate::service::install::ServiceState;
-use crate::ui::home::{render_home, HomeAction, HomeState};
+use crate::ui::home::{render_home, ElevatedServiceAction, HomeAction, HomeState};
 use crate::ui::remote_view::{render_remote_view, RemoteViewAction, RemoteViewState};
 use crate::ui::screen;
 use crate::ui::settings::{render_settings, SettingsState};
@@ -36,9 +36,11 @@ enum GuiCheckEvent {
 #[derive(Default)]
 struct GuiUpdateState {
     checking: bool,
+    applying: bool,
     manual_snap: Option<UpdateStatusSnapshot>,
     staged_for_gui: Option<StagedArtifact>,
     check_rx: Option<std::sync::mpsc::Receiver<GuiCheckEvent>>,
+    apply_rx: Option<std::sync::mpsc::Receiver<(PathBuf, anyhow::Result<()>)>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub struct FlashDeskApp {
     tray: TrayHandle,
     main_hwnd_resolved: bool,
     gui_update: GuiUpdateState,
+    elevated_op_rx: Option<std::sync::mpsc::Receiver<(String, Result<(), String>)>>,
     remote_check_rx: mpsc::UnboundedReceiver<()>,
     restarting_for_update: bool,
 }
@@ -140,6 +143,7 @@ impl FlashDeskApp {
             tray,
             main_hwnd_resolved: main_hwnd != 0,
             gui_update: GuiUpdateState::default(),
+            elevated_op_rx: None,
             remote_check_rx,
             restarting_for_update: false,
         }
@@ -175,19 +179,107 @@ impl FlashDeskApp {
         }
     }
 
-    fn save_and_reload_relay(&self) {
+    fn save_and_reload_relay(&mut self, ctx: &egui::Context) {
         let snap = self.cfg.lock().unwrap().clone();
         if let Err(e) = snap.save(&self.cfg_path) {
             tracing::error!("failed to save config: {e}");
         }
-        // Best-effort silent sync to ProgramData when writable; if UAC blocks it, the GUI
-        // keeps hosting incoming sessions on its own until the user clicks "同步到服务".
+        // Best-effort silent sync to ProgramData when writable; if UAC blocks it, warn the user
+        // clearly (LAN direct also falls back via service_config_matches_disk check).
         if std::path::Path::new(crate::service::install::SHARED_CONFIG_PATH).exists()
             && !snap.service_config_matches_disk()
         {
-            let _ = crate::service::install::sync_config_file_to_program_data(&self.cfg_path);
+            if let Err(e) = crate::service::install::sync_config_file_to_program_data(&self.cfg_path)
+            {
+                tracing::warn!("silent config sync to ProgramData skipped: {e:#}");
+                self.push_toast(
+                    ctx,
+                    theme::Tone::Warn,
+                    "配置已保存，但无权限自动同步到系统服务；请在主页点击「同步到服务」使其生效",
+                );
+            }
         }
         let _ = self.relay_cmd_tx.send(RelayCommand::ReloadConfig(snap));
+    }
+
+    fn trigger_elevated_action(&mut self, ctx: &egui::Context, act: ElevatedServiceAction) {
+        if self.elevated_op_rx.is_some() {
+            self.push_toast(
+                ctx,
+                theme::Tone::Info,
+                "已有管理员提权操作正在等待完成，请稍候…",
+            );
+            return;
+        }
+        let (label, args, ok_msg) = match act {
+            ElevatedServiceAction::InstallService => {
+                let _ = self.cfg.lock().unwrap().save(&self.cfg_path);
+                (
+                    "安装并启动系统服务",
+                    format!("--install-service --config \"{}\"", self.cfg_path.display()),
+                    "已安装并启动 FlashDeskService 系统服务",
+                )
+            }
+            ElevatedServiceAction::UninstallService => (
+                "停止并卸载系统服务",
+                "--uninstall-service".to_string(),
+                "已停止并卸载 FlashDeskService 系统服务",
+            ),
+            ElevatedServiceAction::RestartService => (
+                "重启系统服务",
+                "--restart-service".to_string(),
+                "已重启 FlashDeskService 系统服务",
+            ),
+            ElevatedServiceAction::StartService => (
+                "启动系统服务",
+                "--start-service".to_string(),
+                "已启动 FlashDeskService 系统服务",
+            ),
+            ElevatedServiceAction::SyncServiceConfig => {
+                let _ = self.cfg.lock().unwrap().save(&self.cfg_path);
+                (
+                    "同步配置到系统服务",
+                    format!("--sync-service-config --config \"{}\"", self.cfg_path.display()),
+                    "已同步最新配置到系统服务（3 秒内生效）",
+                )
+            }
+        };
+        self.push_toast(
+            ctx,
+            theme::Tone::Info,
+            format!("正在请求管理员权限执行「{label}」，请在 UAC 弹窗中确认…"),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.elevated_op_rx = Some(rx);
+        let egui_ctx = ctx.clone();
+        let ok_msg = ok_msg.to_string();
+        if std::thread::Builder::new()
+            .name("flashdesk-uac-cmd".into())
+            .spawn(move || {
+                let res = crate::service::install::launch_elevated_service_cmd(&args)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send((ok_msg, res));
+                egui_ctx.request_repaint();
+            })
+            .is_err()
+        {
+            self.elevated_op_rx = None;
+            self.push_toast(ctx, theme::Tone::Danger, format!("{label} 失败：无法创建后台线程"));
+        }
+    }
+
+    fn poll_elevated_ops(&mut self, ctx: &egui::Context) {
+        let outcome = self
+            .elevated_op_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some((ok_msg, res)) = outcome {
+            self.elevated_op_rx = None;
+            match res {
+                Ok(()) => self.push_toast(ctx, theme::Tone::Ok, ok_msg),
+                Err(e) => self.push_toast(ctx, theme::Tone::Danger, format!("操作失败：{e}")),
+            }
+        }
     }
 
     fn start_session(&mut self, ctx: &egui::Context, target: ConnectTarget) {
@@ -355,14 +447,7 @@ impl FlashDeskApp {
         });
     }
 
-    fn restart_to_new_version(&mut self, ctx: &egui::Context, install_dir: &Path) {
-        if let Some(art) = self.gui_update.staged_for_gui.clone() {
-            if let Err(e) = crate::update::apply_staged_for_gui(install_dir, &art) {
-                self.push_toast(ctx, theme::Tone::Danger, format!("应用更新失败：{e:#}"));
-                return;
-            }
-            self.gui_update.staged_for_gui = None;
-        }
+    fn finish_restart_via_launcher(&mut self, ctx: &egui::Context, install_dir: &Path) {
         match crate::update::restart_via_launcher(install_dir) {
             Ok(()) => {
                 self.restarting_for_update = true;
@@ -376,6 +461,60 @@ impl FlashDeskApp {
                 self.push_toast(ctx, theme::Tone::Danger, format!("重启失败：{e:#}"));
             }
         }
+    }
+
+    fn poll_apply_staged_events(&mut self, ctx: &egui::Context) {
+        let outcome = self
+            .gui_update
+            .apply_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some((dir, res)) = outcome {
+            self.gui_update.applying = false;
+            self.gui_update.apply_rx = None;
+            match res {
+                Ok(()) => {
+                    self.gui_update.staged_for_gui = None;
+                    self.finish_restart_via_launcher(ctx, &dir);
+                }
+                Err(e) => {
+                    self.push_toast(ctx, theme::Tone::Danger, format!("应用更新失败：{e:#}"));
+                }
+            }
+        }
+    }
+
+    fn restart_to_new_version(&mut self, ctx: &egui::Context, install_dir: &Path) {
+        if self.gui_update.applying {
+            return;
+        }
+        if let Some(art) = self.gui_update.staged_for_gui.clone() {
+            self.gui_update.applying = true;
+            self.push_toast(
+                ctx,
+                theme::Tone::Info,
+                "正在应用新版本更新（如弹出 UAC 请确认）…",
+            );
+            let dir = install_dir.to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.gui_update.apply_rx = Some(rx);
+            let egui_ctx = ctx.clone();
+            if std::thread::Builder::new()
+                .name("flashdesk-apply-update".into())
+                .spawn(move || {
+                    let res = crate::update::apply_staged_for_gui(&dir, &art);
+                    let _ = tx.send((dir, res));
+                    egui_ctx.request_repaint();
+                })
+                .is_err()
+            {
+                self.gui_update.applying = false;
+                self.gui_update.apply_rx = None;
+                self.push_toast(ctx, theme::Tone::Danger, "应用更新失败：无法创建后台线程");
+            }
+            return;
+        }
+        self.finish_restart_via_launcher(ctx, install_dir);
     }
 
     fn render_update_banner(&mut self, ctx: &egui::Context, sys: &SysStatus) {
@@ -468,7 +607,17 @@ impl FlashDeskApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (text, hover) = match &kind {
                             BannerKind::RestartReady(ver, dir, notes) => {
-                                if theme::small_button(ui, "立即重启更新", theme::Kind::Primary)
+                                let label = if self.gui_update.applying {
+                                    "正在应用更新…"
+                                } else {
+                                    "立即重启更新"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.gui_update.applying,
+                                        egui::Button::new(RichText::new(label).color(c::ACCENT_TEXT))
+                                            .fill(c::ACCENT),
+                                    )
                                     .clicked()
                                 {
                                     self.restart_to_new_version(ctx, dir);
@@ -642,7 +791,7 @@ impl eframe::App for FlashDeskApp {
                     {
                         session.send(ViewerCommand::Disconnect);
                         self.cfg.lock().unwrap().selected_relay_id = Some(new_node.id.clone());
-                        self.save_and_reload_relay();
+                        self.save_and_reload_relay(ctx);
                         self.start_session(
                             ctx,
                             ConnectTarget::Relay {
@@ -660,6 +809,8 @@ impl eframe::App for FlashDeskApp {
 
         let sys = self.sys.lock().unwrap().clone();
         self.poll_gui_update_events(ctx);
+        self.poll_apply_staged_events(ctx);
+        self.poll_elevated_ops(ctx);
         while self.remote_check_rx.try_recv().is_ok() {
             if !sys.agent_ok {
                 self.trigger_check_update(ctx, &sys);
@@ -714,7 +865,7 @@ impl eframe::App for FlashDeskApp {
                 match res {
                     Ok(bundle) => {
                         self.cfg.lock().unwrap().import_bundle(bundle);
-                        self.save_and_reload_relay();
+                        self.save_and_reload_relay(ctx);
                         let t = theme::Toast::new(
                             ctx,
                             theme::Tone::Ok,
@@ -735,6 +886,7 @@ impl eframe::App for FlashDeskApp {
         let mut home_action = HomeAction::None;
         let mut settings_changed = false;
         let mut settings_check_update = false;
+        let mut settings_elevated = None;
         let eff_snap = self.effective_update_snapshot(&sys).cloned();
         let update_checking = self.gui_update.checking;
         egui::CentralPanel::default()
@@ -773,19 +925,23 @@ impl eframe::App for FlashDeskApp {
                                 );
                                 settings_changed = out.config_changed;
                                 settings_check_update = out.check_update;
+                                settings_elevated = out.elevated_action;
                             }
                         });
                     });
             });
 
         if settings_changed {
-            self.save_and_reload_relay();
+            self.save_and_reload_relay(ctx);
         }
         if settings_check_update {
             self.trigger_check_update(ctx, &sys);
         }
+        if let Some(act) = settings_elevated {
+            self.trigger_elevated_action(ctx, act);
+        }
         match home_action {
-            HomeAction::ConfigChanged => self.save_and_reload_relay(),
+            HomeAction::ConfigChanged => self.save_and_reload_relay(ctx),
             HomeAction::GoToSettings => self.active_tab = ActiveTab::Settings,
             HomeAction::ConnectRelay(dev) => self.connect_relay_device(ctx, dev),
             HomeAction::ConnectDirect(addr) => self.start_session(ctx, ConnectTarget::Direct(addr)),
@@ -800,6 +956,7 @@ impl eframe::App for FlashDeskApp {
                     format!("已通知 {dev_name} 立即检查更新"),
                 );
             }
+            HomeAction::RunElevated(act) => self.trigger_elevated_action(ctx, act),
             HomeAction::None => {}
         }
     }

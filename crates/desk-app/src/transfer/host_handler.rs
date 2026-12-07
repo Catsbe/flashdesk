@@ -199,7 +199,11 @@ async fn run_host_file_session_with_legacy_flags<S: AsyncRead + AsyncWrite + Unp
                 } else {
                     let p_clone = trimmed.clone();
                     match tokio::task::spawn_blocking(move || {
-                        std::fs::create_dir_all(Path::new(&p_clone))
+                        crate::transfer::with_user_impersonation_if_needed(
+                            Path::new(&p_clone),
+                            || Ok(std::fs::create_dir_all(Path::new(&p_clone))),
+                        )
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
                     })
                     .await
                     {
@@ -311,76 +315,103 @@ async fn handle_upload_init(
         PathBuf::from(remote_dir.trim())
     };
 
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return FileMsg::UploadAck {
-            transfer_id,
-            resume_offset: 0,
-            already_complete: false,
-            saved_path: String::new(),
-            error: Some(format!("无法创建目标目录: {e}")),
-        };
-    }
-
     let final_path = dir.join(safe_name);
     let saved_str = final_path.to_string_lossy().into_owned();
+    let (part_path, meta_path) = part_and_meta_paths(&final_path);
 
-    if final_path.exists() {
-        if let Ok(meta) = std::fs::metadata(&final_path) {
-            if meta.len() == total_size {
-                let fp_clone = final_path.clone();
-                if let Ok(Ok(existing_sha)) =
-                    tokio::task::spawn_blocking(move || compute_file_sha256(&fp_clone)).await
-                {
-                    if existing_sha == file_sha256 {
-                        return FileMsg::UploadAck {
-                            transfer_id,
-                            resume_offset: total_size,
-                            already_complete: true,
-                            saved_path: saved_str,
-                            error: None,
-                        };
-                    }
-                }
-            }
-        }
+    enum UploadPrepOutcome {
+        EarlyAck(FileMsg),
+        OpenFile {
+            resume_offset: u64,
+            file_res: std::io::Result<std::fs::File>,
+        },
     }
 
-    let (part_path, meta_path) = part_and_meta_paths(&final_path);
-    let mut resume_offset = 0u64;
+    let prep_dir = dir.clone();
+    let prep_final = final_path.clone();
+    let prep_saved = saved_str.clone();
+    let prep_part = part_path.clone();
+    let prep_meta = meta_path.clone();
+    let prep_sha = file_sha256.clone();
 
-    if part_path.exists() && meta_path.exists() {
-        if let Ok(meta_bytes) = std::fs::read(&meta_path) {
-            if let Ok(rm) = serde_json::from_slice::<ResumeMeta>(&meta_bytes) {
-                if rm.total_size == total_size && rm.file_sha256 == file_sha256 {
-                    if let Ok(part_meta) = std::fs::metadata(&part_path) {
-                        if part_meta.len() <= total_size {
-                            resume_offset = part_meta.len();
+    let prep = tokio::task::spawn_blocking(move || {
+        crate::transfer::with_user_impersonation_if_needed(&prep_dir, || {
+            if let Err(e) = std::fs::create_dir_all(&prep_dir) {
+                return Ok(UploadPrepOutcome::EarlyAck(FileMsg::UploadAck {
+                    transfer_id,
+                    resume_offset: 0,
+                    already_complete: false,
+                    saved_path: String::new(),
+                    error: Some(format!("无法创建目标目录: {e}")),
+                }));
+            }
+
+            if prep_final.exists() {
+                if let Ok(meta) = std::fs::metadata(&prep_final) {
+                    if meta.len() == total_size {
+                        if let Ok(existing_sha) = compute_file_sha256(&prep_final) {
+                            if existing_sha == prep_sha {
+                                return Ok(UploadPrepOutcome::EarlyAck(FileMsg::UploadAck {
+                                    transfer_id,
+                                    resume_offset: total_size,
+                                    already_complete: true,
+                                    saved_path: prep_saved,
+                                    error: None,
+                                }));
+                            }
                         }
                     }
                 }
             }
-        }
-    }
 
-    let file_res = if resume_offset > 0 {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&part_path)
-            .await
-    } else {
-        let rm = ResumeMeta {
-            total_size,
-            file_sha256,
-        };
-        if let Ok(json) = serde_json::to_vec(&rm) {
-            let _ = std::fs::write(&meta_path, json);
-        }
-        tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .await
+            let mut resume_offset = 0u64;
+            if prep_part.exists() && prep_meta.exists() {
+                if let Ok(meta_bytes) = std::fs::read(&prep_meta) {
+                    if let Ok(rm) = serde_json::from_slice::<ResumeMeta>(&meta_bytes) {
+                        if rm.total_size == total_size && rm.file_sha256 == prep_sha {
+                            if let Ok(part_meta) = std::fs::metadata(&prep_part) {
+                                if part_meta.len() <= total_size {
+                                    resume_offset = part_meta.len();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let file_res = if resume_offset > 0 {
+                std::fs::OpenOptions::new().write(true).open(&prep_part)
+            } else {
+                let rm = ResumeMeta {
+                    total_size,
+                    file_sha256: prep_sha,
+                };
+                if let Ok(json) = serde_json::to_vec(&rm) {
+                    let _ = std::fs::write(&prep_meta, json);
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&prep_part)
+            };
+
+            Ok(UploadPrepOutcome::OpenFile {
+                resume_offset,
+                file_res,
+            })
+        })
+    })
+    .await;
+
+    let (resume_offset, file_res): (u64, std::io::Result<tokio::fs::File>) = match prep {
+        Ok(Ok(UploadPrepOutcome::EarlyAck(ack))) => return ack,
+        Ok(Ok(UploadPrepOutcome::OpenFile {
+            resume_offset,
+            file_res,
+        })) => (resume_offset, file_res.map(tokio::fs::File::from_std)),
+        Ok(Err(e)) => (0, Err(std::io::Error::other(e.to_string()))),
+        Err(e) => (0, Err(std::io::Error::other(e.to_string()))),
     };
 
     match file_res {
@@ -437,21 +468,60 @@ async fn handle_upload_complete(
     drop(up.file);
 
     let part_clone = up.part_path.clone();
-    let sha_res = tokio::task::spawn_blocking(move || compute_file_sha256(&part_clone)).await;
+    let sha_res = tokio::task::spawn_blocking(move || {
+        crate::transfer::with_user_impersonation_if_needed(&part_clone, || {
+            compute_file_sha256(&part_clone)
+        })
+    })
+    .await;
     match sha_res {
         Ok(Ok(actual)) if actual == up.expected_sha256 => {
-            if up.final_path.exists() {
-                let _ = std::fs::remove_file(&up.final_path);
+            let part_fin = up.part_path.clone();
+            let final_fin = up.final_path.clone();
+            let meta_fin = up.meta_path.clone();
+            let fin_res = tokio::task::spawn_blocking(move || {
+                crate::transfer::with_user_impersonation_if_needed(&final_fin, || {
+                    if final_fin.exists() {
+                        let _ = std::fs::remove_file(&final_fin);
+                    }
+                    std::fs::rename(&part_fin, &final_fin)
+                        .map_err(|e| anyhow::anyhow!("重命名目标文件失败: {e}"))?;
+                    let _ = std::fs::remove_file(&meta_fin);
+                    if crate::transfer::is_running_as_local_system()
+                        && crate::transfer::is_public_desktop_path(&final_fin)
+                    {
+                        if let Err(e) =
+                            base_common::grant_interactive_user_file_modify(&final_fin)
+                        {
+                            tracing::warn!(
+                                "设置公共桌面文件可修改/删除权限失败 {}: {e:#}",
+                                final_fin.display()
+                            );
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+            match fin_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return FileMsg::TransferResult {
+                        transfer_id,
+                        ok: false,
+                        saved_path: String::new(),
+                        error: Some(e.to_string()),
+                    };
+                }
+                Err(e) => {
+                    return FileMsg::TransferResult {
+                        transfer_id,
+                        ok: false,
+                        saved_path: String::new(),
+                        error: Some(format!("完成文件落盘任务异常: {e}")),
+                    };
+                }
             }
-            if let Err(e) = std::fs::rename(&up.part_path, &up.final_path) {
-                return FileMsg::TransferResult {
-                    transfer_id,
-                    ok: false,
-                    saved_path: String::new(),
-                    error: Some(format!("重命名目标文件失败: {e}")),
-                };
-            }
-            let _ = std::fs::remove_file(&up.meta_path);
             FileMsg::TransferResult {
                 transfer_id,
                 ok: true,
@@ -601,7 +671,16 @@ async fn stream_download_to_peer<W: AsyncWrite + Unpin>(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download.bin".into());
 
-    let meta = match tokio::fs::metadata(&remote_path).await {
+    let rp_meta = remote_path.clone();
+    let meta = match tokio::task::spawn_blocking(move || {
+        crate::transfer::with_user_impersonation_if_needed(&rp_meta, || {
+            Ok(std::fs::metadata(&rp_meta))
+        })
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    {
         Ok(m) if m.is_file() => m,
         Ok(_) => {
             let msg = "目标不是普通文件".to_string();
@@ -621,8 +700,13 @@ async fn stream_download_to_peer<W: AsyncWrite + Unpin>(
 
     let total_size = meta.len();
     let rp_clone = remote_path.clone();
-    let file_sha256 =
-        match tokio::task::spawn_blocking(move || compute_file_sha256(&rp_clone)).await {
+    let file_sha256 = match tokio::task::spawn_blocking(move || {
+        crate::transfer::with_user_impersonation_if_needed(&rp_clone, || {
+            compute_file_sha256(&rp_clone)
+        })
+    })
+    .await
+    {
             Ok(Ok(sha)) => sha,
             Ok(Err(e)) => {
                 let msg = format!("读取文件校验失败: {e}");
@@ -657,7 +741,16 @@ async fn stream_download_to_peer<W: AsyncWrite + Unpin>(
     )
     .await?;
 
-    let mut file = match tokio::fs::File::open(&remote_path).await {
+    let rp_open = remote_path.clone();
+    let mut file = match tokio::task::spawn_blocking(move || {
+        crate::transfer::with_user_impersonation_if_needed(&rp_open, || {
+            Ok(std::fs::File::open(&rp_open).map(tokio::fs::File::from_std))
+        })
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    {
         Ok(f) => f,
         Err(e) => {
             let msg = format!("打开文件失败: {e}");

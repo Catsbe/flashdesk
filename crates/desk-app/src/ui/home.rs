@@ -3,7 +3,7 @@ use crate::codec::CodecCapabilities;
 use crate::config::{default_hostname, AppConfig};
 use crate::net::relay_client::RelayCommand;
 use crate::net::RelayStatus;
-use crate::service::install::{launch_elevated_service_cmd, ServiceState};
+use crate::service::install::ServiceState;
 use crate::ui::sysinfo::SysStatus;
 use crate::ui::theme::{self, c, Kind, Toast, Tone};
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText};
@@ -13,6 +13,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedServiceAction {
+    InstallService,
+    UninstallService,
+    RestartService,
+    StartService,
+    SyncServiceConfig,
+}
+
 pub enum HomeAction {
     None,
     ConnectRelay(OnlineDevice),
@@ -21,6 +30,7 @@ pub enum HomeAction {
     ConfigChanged,
     CheckUpdate,
     TriggerPeerUpdate(uuid::Uuid, String),
+    RunElevated(ElevatedServiceAction),
 }
 
 pub struct HomeState {
@@ -69,19 +79,9 @@ pub(crate) fn service_summary(sys: &SysStatus) -> (Color32, &'static str) {
     }
 }
 
-pub(crate) fn install_service(cfg_path: &Path, cfg: &AppConfig) -> Result<(), String> {
+pub(crate) fn try_sync_service_config_local(cfg_path: &Path, cfg: &AppConfig) -> bool {
     let _ = cfg.save(cfg_path);
-    let args = format!("--install-service --config \"{}\"", cfg_path.display());
-    launch_elevated_service_cmd(&args).map_err(|e| e.to_string())
-}
-
-pub(crate) fn sync_service_config(cfg_path: &Path, cfg: &AppConfig) -> Result<(), String> {
-    let _ = cfg.save(cfg_path);
-    if crate::service::install::sync_config_file_to_program_data(cfg_path).is_ok() {
-        return Ok(());
-    }
-    let args = format!("--sync-service-config --config \"{}\"", cfg_path.display());
-    launch_elevated_service_cmd(&args).map_err(|e| e.to_string())
+    crate::service::install::sync_config_file_to_program_data(cfg_path).is_ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,9 +317,21 @@ fn this_device_card(
                         .on_hover_text("启动已安装的 FlashDeskService（支持锁屏、登录界面和 UAC）")
                         .clicked()
                     {
-                        match crate::service::install::start_service_for_ui() {
-                            Ok(()) => toast(ui, state, Tone::Ok, "已启动系统服务"),
-                            Err(e) => toast(ui, state, Tone::Danger, format!("启动失败：{e}")),
+                        match crate::service::install::try_start_service_direct() {
+                            crate::service::install::DirectServiceControl::Ok
+                            | crate::service::install::DirectServiceControl::AlreadyInState => {
+                                toast(ui, state, Tone::Ok, "已启动系统服务");
+                            }
+                            crate::service::install::DirectServiceControl::AccessDenied => {
+                                *action =
+                                    HomeAction::RunElevated(ElevatedServiceAction::StartService);
+                            }
+                            crate::service::install::DirectServiceControl::NotInstalled => {
+                                toast(ui, state, Tone::Danger, "启动失败：系统服务尚未安装");
+                            }
+                            crate::service::install::DirectServiceControl::Failed(e) => {
+                                toast(ui, state, Tone::Danger, format!("启动失败：{e}"));
+                            }
                         }
                     }
                 } else if sys.service != ServiceState::Running {
@@ -327,31 +339,22 @@ fn this_device_card(
                         .on_hover_text("需要管理员权限 (UAC)。安装后可远控锁屏、登录界面和 UAC 弹窗")
                         .clicked()
                     {
-                        match install_service(cfg_path, conf) {
-                            Ok(()) => toast(ui, state, Tone::Info, "已请求安装并启动 FlashDeskService（请在 UAC 弹窗中确认）"),
-                            Err(e) => toast(ui, state, Tone::Danger, format!("服务安装失败：{e}")),
-                        }
+                        *action = HomeAction::RunElevated(ElevatedServiceAction::InstallService);
                     }
                 } else if !sys.agent_ok {
                     if theme::small_button(ui, "重启服务", Kind::Secondary).clicked() {
-                        match launch_elevated_service_cmd("--restart-service") {
-                            Ok(()) => toast(
-                                ui,
-                                state,
-                                Tone::Info,
-                                "已请求重启 FlashDeskService；若仍无法启动，请查看 C:\\ProgramData\\FlashDesk\\flashdesk-service.log",
-                            ),
-                            Err(e) => toast(ui, state, Tone::Danger, format!("重启失败：{e}")),
-                        }
+                        *action = HomeAction::RunElevated(ElevatedServiceAction::RestartService);
                     }
                 } else if !sys.service_config_synced
                     && theme::small_button(ui, "同步到服务", Kind::Primary)
                         .on_hover_text("桌面端已自动接管普通被控；同步后系统服务将支持锁屏与 UAC（3 秒内生效）")
                         .clicked()
                 {
-                    match sync_service_config(cfg_path, conf) {
-                        Ok(()) => toast(ui, state, Tone::Ok, "已同步最新配置到系统服务（3 秒内生效）"),
-                        Err(e) => toast(ui, state, Tone::Danger, format!("同步失败：{e}")),
+                    if try_sync_service_config_local(cfg_path, conf) {
+                        toast(ui, state, Tone::Ok, "已同步最新配置到系统服务（3 秒内生效）");
+                    } else {
+                        *action =
+                            HomeAction::RunElevated(ElevatedServiceAction::SyncServiceConfig);
                     }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

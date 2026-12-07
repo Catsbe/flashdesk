@@ -73,6 +73,10 @@ pub async fn serve_direct_connection(mut stream: TcpStream, opts: HostSessionOpt
     }
 }
 
+fn direct_defers_to_agent(agent_mode: bool, agent_ok: bool, cfg_matches_disk: bool) -> bool {
+    !agent_mode && agent_ok && cfg_matches_disk
+}
+
 pub fn spawn_direct_listener(
     cfg: Arc<Mutex<AppConfig>>,
     caps: CodecCapabilities,
@@ -85,11 +89,19 @@ pub fn spawn_direct_listener(
 
         // Bind supervisor: the port must always be owned by exactly one live host.
         // - agent: retry binding forever (the GUI may hold the port from an earlier takeover).
-        // - GUI: stay out of the way while a healthy SYSTEM agent exists; otherwise bind/retry so
-        //   LAN direct keeps working when the agent is dead (degraded non-SYSTEM hosting).
+        // - GUI: stay out of the way while a healthy SYSTEM agent is running *with matching
+        //   config*; otherwise bind/retry so LAN direct reflects allow_incoming/revoked/port
+        //   changes immediately when ProgramData could not be synced without UAC.
         loop {
-            let port = cfg.lock().unwrap().direct_listen_port;
-            if !agent_mode && crate::service::health::agent_healthy() {
+            let (port, cfg_matches) = {
+                let g = cfg.lock().unwrap();
+                (g.direct_listen_port, g.service_config_matches_disk())
+            };
+            if direct_defers_to_agent(
+                agent_mode,
+                crate::service::health::agent_healthy(),
+                cfg_matches,
+            ) {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -102,6 +114,15 @@ pub fn spawn_direct_listener(
                         bind_addr,
                         agent_mode
                     );
+                    if agent_mode {
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = base_common::ensure_direct_firewall_rule(port) {
+                                tracing::warn!(
+                                    "ensure firewall rule for port {port} failed: {e:#}"
+                                );
+                            }
+                        });
+                    }
                     l
                 }
                 Err(e) => {
@@ -144,12 +165,19 @@ pub fn spawn_direct_listener(
                         tokio::spawn(serve_direct_connection(stream, opts));
                     }
                     _ = health_tick.tick() => {
-                        let cur_port = cfg.lock().unwrap().direct_listen_port;
+                        let (cur_port, cur_matches) = {
+                            let g = cfg.lock().unwrap();
+                            (g.direct_listen_port, g.service_config_matches_disk())
+                        };
                         if cur_port != port {
                             tracing::info!("direct listen port changed to {cur_port}; rebinding");
                             break;
                         }
-                        if !agent_mode && crate::service::health::agent_healthy() {
+                        if direct_defers_to_agent(
+                            agent_mode,
+                            crate::service::health::agent_healthy(),
+                            cur_matches,
+                        ) {
                             tracing::info!(
                                 "direct LAN listener yielding port {port} to healthy SYSTEM agent"
                             );
@@ -162,4 +190,17 @@ pub fn spawn_direct_listener(
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_defers_to_agent_requires_matching_service_config() {
+        assert!(direct_defers_to_agent(false, true, true));
+        assert!(!direct_defers_to_agent(false, true, false));
+        assert!(!direct_defers_to_agent(false, false, true));
+        assert!(!direct_defers_to_agent(true, true, true));
+    }
 }

@@ -4,8 +4,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, HWND,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, HWND,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD,
@@ -20,12 +21,14 @@ use windows::Win32::System::Services::{
     SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
     SERVICE_WIN32_OWN_PROCESS,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 pub const SERVICE_NAME: &str = "FlashDeskService";
 pub const SERVICE_DISPLAY_NAME: &str = "FlashDesk 远程桌面后台服务";
 pub const SHARED_CONFIG_PATH: &str = r"C:\ProgramData\FlashDesk\config.json";
+pub const ELEVATED_CLI_LOG_PATH: &str = r"C:\ProgramData\FlashDesk\flashdesk-elevated.log";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -106,14 +109,14 @@ pub fn sync_config_file_to_program_data(source_cfg: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(parent)?;
     }
     if source_cfg != dst {
-        std::fs::copy(source_cfg, &dst).with_context(|| {
-            format!(
-                "复制配置 {} -> {} 失败",
-                source_cfg.display(),
-                dst.display()
-            )
-        })?;
+        // Direct in-place write preserves existing file ACLs (IU Modify on config.json) even when
+        // non-elevated GUI users only hold modify permission on the file, not the ProgramData dir.
+        let content = std::fs::read(source_cfg)
+            .with_context(|| format!("读取配置 {} 失败", source_cfg.display()))?;
+        std::fs::write(&dst, &content)
+            .with_context(|| format!("写入配置 {} 失败", dst.display()))?;
     }
+    let _ = base_common::ensure_shared_config_writable(&dst);
     Ok(dst)
 }
 
@@ -263,6 +266,14 @@ pub fn install_and_start_service(source_cfg: Option<&Path>) -> Result<()> {
                 return Err(e.into());
             }
         }
+    }
+
+    let _ = base_common::ensure_shared_config_writable(std::path::Path::new(SHARED_CONFIG_PATH));
+    let port = base_common::read_direct_listen_port_from_config(std::path::Path::new(
+        SHARED_CONFIG_PATH,
+    ));
+    if let Err(e) = base_common::ensure_direct_firewall_rule(port) {
+        tracing::warn!("设置直连防火墙规则失败 (port={port}): {e:#}");
     }
 
     Ok(())
@@ -462,17 +473,6 @@ pub fn stop_service_for_app_exit() {
     }
 }
 
-/// Starts an already-installed `FlashDeskService` from the GUI, falling back to UAC once if
-/// needed.
-pub fn start_service_for_ui() -> Result<()> {
-    match try_start_service_direct() {
-        DirectServiceControl::Ok | DirectServiceControl::AlreadyInState => Ok(()),
-        DirectServiceControl::AccessDenied => launch_elevated_service_cmd("--start-service"),
-        DirectServiceControl::NotInstalled => anyhow::bail!("系统服务尚未安装"),
-        DirectServiceControl::Failed(msg) => anyhow::bail!("启动系统服务失败: {msg}"),
-    }
-}
-
 /// Stops (if running) and starts the service again, e.g. after replacing flashdesk.exe or when the
 /// desktop agent failed to spawn. Requires Administrator.
 pub fn restart_service() -> Result<()> {
@@ -516,25 +516,74 @@ pub fn stop_and_uninstall_service() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn interpret_elevated_exit_code(wait_res: u32, exit_code: u32) -> Result<()> {
+    if wait_res != WAIT_OBJECT_0.0 {
+        anyhow::bail!(
+            "等待提权操作超时或异常 (wait=0x{wait_res:08X})，详情见日志: {ELEVATED_CLI_LOG_PATH}"
+        );
+    }
+    if exit_code != 0 {
+        anyhow::bail!(
+            "提权操作失败 (exit_code={exit_code})，详情见日志: {ELEVATED_CLI_LOG_PATH}"
+        );
+    }
+    Ok(())
+}
+
 /// Launches an elevated child `flashdesk.exe` via UAC `runas` to install, uninstall,
-/// or sync config to `FlashDeskService`.
+/// or sync config to `FlashDeskService`, waiting for the child to exit and checking its exit code.
 pub fn launch_elevated_service_cmd(args: &str) -> Result<()> {
     let exe = std::env::current_exe().context("无法获取当前 exe 路径")?;
     let exe_w = to_wide_null(exe.as_os_str());
     let args_w = to_wide_null(OsStr::new(args));
 
-    let ret = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR(args_w.as_ptr()),
-            PCWSTR::null(),
-            SW_HIDE,
-        )
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND::default(),
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(args_w.as_ptr()),
+        lpDirectory: PCWSTR::null(),
+        nShow: SW_HIDE.0,
+        ..Default::default()
     };
-    if (ret.0 as isize) <= 32 {
-        anyhow::bail!("提权操作被取消或启动失败 (code={})", ret.0 as isize);
+
+    if let Err(e) = unsafe { ShellExecuteExW(&mut sei) } {
+        anyhow::bail!("提权操作被取消或启动失败: {e}");
     }
-    Ok(())
+    if sei.hProcess.is_invalid() {
+        anyhow::bail!("提权操作未返回进程句柄");
+    }
+
+    let mut exit_code = 1u32;
+    let wait_res = unsafe {
+        let w = WaitForSingleObject(sei.hProcess, 60_000);
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        let _ = CloseHandle(sei.hProcess);
+        w
+    };
+    interpret_elevated_exit_code(wait_res.0, exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+
+    #[test]
+    fn elevated_exit_code_interpretation_distinguishes_success_failure_and_timeout() {
+        assert!(interpret_elevated_exit_code(WAIT_OBJECT_0.0, 0).is_ok());
+        let fail_err = interpret_elevated_exit_code(WAIT_OBJECT_0.0, 1)
+            .expect_err("non-zero exit code must error")
+            .to_string();
+        assert!(fail_err.contains("exit_code=1"));
+        assert!(fail_err.contains(ELEVATED_CLI_LOG_PATH));
+
+        let timeout_err = interpret_elevated_exit_code(WAIT_TIMEOUT.0, 0)
+            .expect_err("wait timeout must error")
+            .to_string();
+        assert!(timeout_err.contains("超时"));
+        assert!(timeout_err.contains(ELEVATED_CLI_LOG_PATH));
+    }
 }

@@ -286,6 +286,20 @@ fn open_log_file(path: &std::path::Path) -> Option<std::fs::File> {
 /// took ~12 ms), which capped the capture loop around 40 fps and slowed the 1 ms MF event
 /// polling. Since Windows 11 the request is per-process and may be dropped for occluded /
 /// minimised window-owning processes unless timer-resolution power throttling is opted out of.
+fn elevated_cli_log_path() -> PathBuf {
+    let shared = PathBuf::from(service::install::ELEVATED_CLI_LOG_PATH);
+    if let Some(parent) = shared.parent() {
+        if std::fs::create_dir_all(parent).is_ok() {
+            let probe = parent.join(format!(".log-probe-{}", std::process::id()));
+            if std::fs::write(&probe, b"ok").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return shared;
+            }
+        }
+    }
+    std::env::temp_dir().join("flashdesk-elevated.log")
+}
+
 fn enable_high_resolution_timers() {
     use windows::Win32::System::Threading::{
         GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
@@ -323,6 +337,8 @@ fn main() -> Result<()> {
             std::env::set_var("RUST_LOG", "warn");
         }
         init_logging(None);
+    } else if cli.self_test {
+        init_logging(None);
     } else if cli.install_service
         || cli.uninstall_service
         || cli.restart_service
@@ -330,9 +346,19 @@ fn main() -> Result<()> {
         || cli.stop_service
         || cli.sync_service_config
         || cli.apply_staged_update
-        || cli.self_test
     {
-        init_logging(None);
+        init_logging(Some(&elevated_cli_log_path()));
+        tracing::info!(
+            "elevated CLI v{} starting (install={}, uninstall={}, restart={}, start={}, stop={}, sync_cfg={}, apply_staged={})",
+            update::CORE_VERSION,
+            cli.install_service,
+            cli.uninstall_service,
+            cli.restart_service,
+            cli.start_service,
+            cli.stop_service,
+            cli.sync_service_config,
+            cli.apply_staged_update
+        );
     } else if cli.service {
         let cfg_path = cli
             .config
@@ -351,39 +377,69 @@ fn main() -> Result<()> {
     }
 
     if cli.install_service {
-        return install_and_start_service(cli.config.as_deref());
+        if let Err(e) = install_and_start_service(cli.config.as_deref()) {
+            tracing::error!("--install-service failed: {e:#}");
+            return Err(e);
+        }
+        return Ok(());
     }
     if cli.uninstall_service {
-        return stop_and_uninstall_service();
+        if let Err(e) = stop_and_uninstall_service() {
+            tracing::error!("--uninstall-service failed: {e:#}");
+            return Err(e);
+        }
+        return Ok(());
     }
     if cli.restart_service {
-        return service::install::restart_service();
+        if let Err(e) = service::install::restart_service() {
+            tracing::error!("--restart-service failed: {e:#}");
+            return Err(e);
+        }
+        return Ok(());
     }
     if cli.start_service {
-        return service::install::start_service_elevated();
+        if let Err(e) = service::install::start_service_elevated() {
+            tracing::error!("--start-service failed: {e:#}");
+            return Err(e);
+        }
+        return Ok(());
     }
     if cli.stop_service {
-        return service::install::stop_service_elevated();
+        if let Err(e) = service::install::stop_service_elevated() {
+            tracing::error!("--stop-service failed: {e:#}");
+            return Err(e);
+        }
+        return Ok(());
     }
     if cli.sync_service_config {
         let src = cli.config.unwrap_or_else(AppConfig::resolve_path);
-        sync_config_file_to_program_data(&src)?;
+        if let Err(e) = sync_config_file_to_program_data(&src) {
+            tracing::error!("--sync-service-config failed: {e:#}");
+            return Err(e);
+        }
         return Ok(());
     }
     if cli.apply_staged_update {
-        let dir = cli
-            .install_dir
-            .ok_or_else(|| anyhow::anyhow!("--install-dir is required"))?;
-        let staged = cli
-            .staged
-            .ok_or_else(|| anyhow::anyhow!("--staged is required"))?;
-        let ver = cli
-            .version
-            .ok_or_else(|| anyhow::anyhow!("--version is required"))?;
-        let sha = cli
-            .sha256
-            .ok_or_else(|| anyhow::anyhow!("--sha256 is required"))?;
-        return update::apply_staged_update_cli(&dir, &staged, &ver, &sha);
+        let res = (|| -> Result<()> {
+            let dir = cli
+                .install_dir
+                .ok_or_else(|| anyhow::anyhow!("--install-dir is required"))?;
+            let staged = cli
+                .staged
+                .ok_or_else(|| anyhow::anyhow!("--staged is required"))?;
+            let ver = cli
+                .version
+                .ok_or_else(|| anyhow::anyhow!("--version is required"))?;
+            let sha = cli
+                .sha256
+                .ok_or_else(|| anyhow::anyhow!("--sha256 is required"))?;
+            update::apply_staged_update_cli(&dir, &staged, &ver, &sha)
+        })();
+        if let Err(e) = res {
+            tracing::error!("--apply-staged-update failed: {e:#}");
+            return Err(e);
+        }
+        return Ok(());
     }
     if cli.service {
         let cfg_path = cli

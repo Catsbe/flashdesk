@@ -11,8 +11,8 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, LRESULT,
-    POINT, TRUE, WPARAM,
+    CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FALSE, HANDLE,
+    HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPV5HEADER, BI_BITFIELDS,
@@ -45,6 +45,66 @@ const MENU_ID_QUIT: u32 = 1002;
 const TRAY_TIP: &str = "FlashDesk — 远程桌面（点击打开窗口）";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\FlashDeskGuiSingleInstance";
 pub const MAIN_WINDOW_TITLE: &str = "FlashDesk — 自建高速远程桌面";
+const MSGFLT_ALLOW: u32 = 1;
+const WM_DROPFILES: u32 = 0x0233;
+const WM_COPYDATA: u32 = 0x004A;
+const WM_COPYGLOBALDATA: u32 = 0x0049;
+
+#[link(name = "user32")]
+extern "system" {
+    fn ChangeWindowMessageFilterEx(
+        hwnd: HWND,
+        message: u32,
+        action: u32,
+        change_filter_struct: *mut c_void,
+    ) -> BOOL;
+}
+
+/// Allows lower-integrity processes (Explorer drag-and-drop, non-elevated instance wakeup) to
+/// deliver the specified messages to an elevated FlashDesk window across UIPI.
+pub fn allow_uipi_window_messages(hwnd: HWND, messages: &[u32]) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut all_ok = true;
+    for &msg in messages {
+        if msg == 0 {
+            continue;
+        }
+        let ok = unsafe {
+            ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, std::ptr::null_mut())
+        }
+        .as_bool();
+        if !ok {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+fn allow_main_window_uipi_drops(main_hwnd: isize) {
+    if main_hwnd != 0 {
+        let hwnd = HWND(main_hwnd as *mut c_void);
+        let _ = allow_uipi_window_messages(
+            hwnd,
+            &[WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA],
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutexAcquireOutcome {
+    AlreadyRunning,
+    OtherError,
+}
+
+fn classify_mutex_create_error(win32_err: u32) -> MutexAcquireOutcome {
+    if win32_err == ERROR_ACCESS_DENIED.0 || win32_err == ERROR_ALREADY_EXISTS.0 {
+        MutexAcquireOutcome::AlreadyRunning
+    } else {
+        MutexAcquireOutcome::OtherError
+    }
+}
 
 /// Holds the session-scoped named mutex preventing duplicate GUI instances.
 pub struct SingleInstanceGuard(HANDLE);
@@ -62,14 +122,26 @@ impl Drop for SingleInstanceGuard {
 fn try_acquire_named_mutex(name: &str) -> Option<SingleInstanceGuard> {
     let mut wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        let Ok(handle) = CreateMutexW(None, false, PCWSTR(wide.as_mut_ptr())) else {
-            return Some(SingleInstanceGuard(HANDLE::default()));
-        };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(handle);
-            return None;
+        match CreateMutexW(None, false, PCWSTR(wide.as_mut_ptr())) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+                Some(SingleInstanceGuard(handle))
+            }
+            Err(e) => {
+                let win32_code = (e.code().0 as u32) & 0xFFFF;
+                if e.code() == ERROR_ACCESS_DENIED.to_hresult()
+                    || classify_mutex_create_error(win32_code) == MutexAcquireOutcome::AlreadyRunning
+                {
+                    None
+                } else {
+                    tracing::warn!("CreateMutexW unexpected error (fail-open): {e}");
+                    Some(SingleInstanceGuard(HANDLE::default()))
+                }
+            }
         }
-        Some(SingleInstanceGuard(handle))
     }
 }
 
@@ -162,6 +234,7 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     pub fn spawn(main_hwnd: isize, egui_ctx: egui::Context) -> Self {
+        allow_main_window_uipi_drops(main_hwnd);
         let tray_hwnd = Arc::new(AtomicIsize::new(0));
         let main_hwnd_arc = Arc::new(AtomicIsize::new(main_hwnd));
         let quit_flag = Arc::new(AtomicBool::new(false));
@@ -208,6 +281,7 @@ impl TrayHandle {
     pub fn set_main_hwnd(&self, hwnd: isize) {
         if hwnd != 0 {
             self.main_hwnd.store(hwnd, Ordering::Release);
+            allow_main_window_uipi_drops(hwnd);
         }
     }
 
@@ -314,6 +388,7 @@ fn run_tray_thread(
             return;
         };
 
+        let _ = allow_uipi_window_messages(hwnd, &[WM_TRAY_SHOW_MAIN, taskbar_created_msg]);
         let added = add_tray_icon(hwnd, hicon);
         (*state_ptr).icon_added = added;
         if !added {
@@ -619,5 +694,47 @@ mod tests {
         assert!(try_acquire_named_mutex(&name).is_none());
         drop(first);
         assert!(try_acquire_named_mutex(&name).is_some());
+    }
+
+    #[test]
+    fn mutex_access_denied_is_fail_closed() {
+        assert_eq!(
+            classify_mutex_create_error(ERROR_ACCESS_DENIED.0),
+            MutexAcquireOutcome::AlreadyRunning
+        );
+        assert_eq!(
+            classify_mutex_create_error(ERROR_ALREADY_EXISTS.0),
+            MutexAcquireOutcome::AlreadyRunning
+        );
+        assert_eq!(classify_mutex_create_error(2), MutexAcquireOutcome::OtherError);
+    }
+
+    #[test]
+    fn allow_uipi_window_messages_succeeds_on_real_window() {
+        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WS_OVERLAPPED};
+        assert!(!allow_uipi_window_messages(HWND::default(), &[WM_DROPFILES]));
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("FlashDeskUipiTest"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW");
+            let ok = allow_uipi_window_messages(
+                hwnd,
+                &[WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA, WM_TRAY_SHOW_MAIN],
+            );
+            let _ = DestroyWindow(hwnd);
+            assert!(ok, "ChangeWindowMessageFilterEx should succeed on a real window");
+        }
     }
 }
