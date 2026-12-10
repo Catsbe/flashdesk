@@ -19,7 +19,7 @@
 - **低延迟 60fps 画面链路**：DXGI `DuplicateOutput1 → DuplicateOutput → GDI BitBlt` 三层抓屏降级；MF 硬件 HEVC / H.264 低延迟 CBR + OpenH264 软编回退（运行时热切换）；异步 MFT 超时轮询 + 常驻 rayon 像素转换线程池；视频通道反向 `FrameAck` 延迟闸门 + 自适应码率（ABR）+ 1080p/720p 分辨率上限，5M 小水管稳定 ~100 ms 量级；内置 `--link-bench` 端到端限速基准。
 - **可拖动悬浮工具栏与独立文件传输窗口**：远控顶部悬浮工具栏支持自由拖动与双击复位、默认收起「详情」HUD；独立非置顶原生文件传输子窗支持 256 KiB 分块断点续传（`.fdesk.part/.fdesk.meta`）、SHA-256 校验、文件夹递归传输、本地↔远程双栏互拖、多选及新建目录。
 - **双向剪贴板与按需虚拟屏**：双向剪贴板（文本 / 图片 ≤ 8 MiB，序列号防回环，单常驻重试 worker 兼容 UAC 切换）与按需虚拟显示器管理（Parsec VDD / OrayIddDriver 检测与开关）。
-- **原生外观与零依赖**：`eframe + glow(OpenGL)` 渲染兼容独显 / 核显 / 虚拟机；全套 Windows EXE 嵌入多分辨率 [assets/flashdesk.ico](assets/flashdesk.ico)（16–256 px）并全量静态链接零外部 MinGW DLL。
+- **原生外观与零依赖**：`eframe + glow(OpenGL)` 渲染兼容独显 / 核显 / 虚拟机；Windows GUI / 基座 / 安装器 EXE 均嵌入多分辨率 [assets/flashdesk.ico](assets/flashdesk.ico)（16–256 px），全套发布产物全量静态链接零外部 MinGW DLL。
 
 ## 工作区结构
 

@@ -1,6 +1,6 @@
 # FlashDesk 架构设计与工作区总览
 
-> 本文档只记录**当前生效的系统架构、模块职责、网络拓扑与工具链约束**（同步至 `v0.1.12`）。
+> 本文档只记录**当前生效的系统架构、模块职责、网络拓扑与工具链约束**（当前版本见 [Cargo.toml](../Cargo.toml)）。
 > - 安装包、基座隔离与 OTA 差量更新详述见 [AUTO_UPDATE_AND_INSTALLER.md](AUTO_UPDATE_AND_INSTALLER.md)
 > - 历史排错与避坑记录见 [PITFALLS.md](PITFALLS.md)（按症状查索引，不必通读）
 > - 测试、打包审计与真机联调见 [TESTING.md](TESTING.md)

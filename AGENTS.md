@@ -1,5 +1,7 @@
 # AGENTS.md — FlashDesk 开发接手薄入口
 
+> **上次文档体检**：2026-12-10（基线 `d220e42`）
+
 自建不限速 60fps Windows 远程桌面（Rust workspace：`protocol` + `relay-server` + `base-common` + `base-runtime` + `desk-app` + `release-tool` + `installer`，当前版本号见 [Cargo.toml](Cargo.toml)）。
 
 ---

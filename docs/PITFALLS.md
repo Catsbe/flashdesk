@@ -1,6 +1,6 @@
 # FlashDesk 工程踩坑与排错库
 
-> 本文档是按需检索的排错参考库（同步至 `v0.1.12`，整合原 Pitfalls `#1–#24`、跨会话工程补坑 `#S1–#S11` 及 `v0.1.9–v0.1.12` 新增踩坑 `#25–#28`）。
+> 本文档是按需检索的排错参考库（当前版本见 [Cargo.toml](../Cargo.toml)，整合原 Pitfalls `#1–#24`、跨会话工程补坑 `#S1–#S11` 及后续新增踩坑 `#25–#28`）。
 > **请先通过下方索引表定位对应编号，无需通读全文。** 2026-12-01 的早期阶段全景快照已冷归档于 [archive/PITFALLS_SUMMARY_2026-12-01.md](archive/PITFALLS_SUMMARY_2026-12-01.md)。
 
 ---
@@ -54,7 +54,7 @@
 
 ### 坑 #S1–#S3：安装卸载归属、PE 图标缓存与 OTA 双端版本错配
 - **#S1（安装/卸载服务归属与延时自删）**：安装器与卸载器必须校验 `FlashDeskService` 镜像路径归属防误伤异路径服务，延时清理自删命令须严格转义含空格路径。
-- **#S2（PE `.rsrc` 图标与桌面刷新）**：7 个发布 EXE 均需通过 `build.rs` 嵌入 `.rsrc` 图标；创建 `.lnk` 后调 `SetIconLocation(..., 0)` + `SHChangeNotify(SHCNE_ASSOCCHANGED)` 刷新缓存。
+- **#S2（PE `.rsrc` 图标与桌面刷新）**：5 个 Windows GUI/基座发布 EXE（`flashdesk.exe`、`flashdesk-svc.exe`、`flashdesk-launcher.exe`、`flashdesk-uninstall.exe`、`flashdesk-setup-stub.exe`/`FlashDesk-Setup.exe`）需通过对应 crate 的 `build.rs` 嵌入 `.rsrc` 图标（`flashdesk-release.exe` 与 `flashdesk-relay.exe` 为 CLI 程序，无 `build.rs`，只审计零 MinGW DLL）；创建 `.lnk` 后调 `SetIconLocation(..., 0)` + `SHChangeNotify(SHCNE_ASSOCCHANGED)` 刷新缓存。
 - **#S3（OTA 切槽不自动强杀已开托盘 GUI & 版本号对齐）**：系统服务 OTA 切槽只自动重启 `--agent`，常驻托盘的旧版 GUI 仍停留在旧版本槽，直到用户点「立即重启更新」或彻底退出重开；排查双端问题先核对主页右下角版本号。`build-setup --version` 与 `publish --version` 须手动与 [Cargo.toml](../Cargo.toml) 对齐。
 
 ---
