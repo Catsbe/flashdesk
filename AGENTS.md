@@ -1,88 +1,67 @@
-# AGENTS.md — FlashDesk 开发者与 AI 接手必读指南
+# AGENTS.md — FlashDesk 开发接手薄入口
 
-本仓库为自建不限速 60fps Windows 远程桌面 **FlashDesk**（Rust workspace：`protocol` + `relay-server` + `base-common` + `base-runtime` + `desk-app` + `release-tool` + `installer`）。
-**修改任何核心代码前，请先通读完整设计及避坑记录：[ARCHITECTURE_AND_PITFALLS.md](docs/ARCHITECTURE_AND_PITFALLS.md) 与 [AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md)。**
+自建不限速 60fps Windows 远程桌面（Rust workspace：`protocol` + `relay-server` + `base-common` + `base-runtime` + `desk-app` + `release-tool` + `installer`，当前版本号见 [Cargo.toml](Cargo.toml)）。
 
 ---
 
-## 1. 硬性环境与工具链约束
-- **严禁写入 `~/.rustup` 或 `~/.cargo`**，所有工具链与产物缓存都在 `D:\Rust`。每次执行 `cargo`/`rustup` 必须带以下环境头：
+## 1. 按需文档路由（不必通读全部文档）
+
+| 你的任务 | 只读对应文档 |
+| :--- | :--- |
+| 了解模块分工、网络拓扑、无 `D:` 盘工具链覆盖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| 改动安装包、轻量基座、OTA 差量更新、跨机发版 CLI | [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) |
+| 运行测试、编译打包、PE 审计、`--self-test`、`--link-bench`、真机联调 | [docs/TESTING.md](docs/TESTING.md) |
+| 排查具体故障、核查历史踩坑根因（先看顶部索引表） | [docs/PITFALLS.md](docs/PITFALLS.md) |
+| 部署或升级 Linux 中转服、`nftables` / `firewalld` 防火墙 | [deploy/README.md](deploy/README.md) |
+| 查看未做扩展方向与待拍板项 | [docs/backlog.md](docs/backlog.md) |
+
+> `docs/archive/` 为历史冷归档快照，日常开发不要读取或维护。
+
+---
+
+## 2. 硬性环境与工具链约束
+
+- **严禁写入 `~/.rustup` 或 `~/.cargo`**，严禁切回 MSVC，严禁把 `target-dir` 移回中文路径（MinGW `dlltool`/`objdump`/`windres` 不兼容中文）。
+- 标准 `D:\Rust` 环境头（每次 `cargo` / `rustup` 必带；无 `D:` 盘机器用环境变量覆盖到如 `C:\Rust`，**不要改 [.cargo/config.toml](.cargo/config.toml)**，完整覆盖命令见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §四）：
   ```powershell
-  $env:RUSTUP_HOME = "D:\Rust\rustup"
-  $env:CARGO_HOME = "D:\Rust\cargo"
+  $env:RUSTUP_HOME = "D:\Rust\rustup"; $env:CARGO_HOME = "D:\Rust\cargo"
   $env:PATH = "D:\Rust\cargo\bin;D:\Rust\mingw64\bin;$env:PATH"
   ```
-- **不要改成 MSVC**（沙箱无提权），也**不要把 `target-dir` 移回中文路径**（MinGW `dlltool`/`objdump` 不兼容中文路径，[.cargo/config.toml](.cargo/config.toml) 已指向 `D:\Rust\target-flashdesk`）。
-- 机器没有 `D:` 数据盘时：同一套工具链装到 `C:\Rust` 之类的纯 ASCII 非用户目录，**不改配置文件**，用 `CARGO_TARGET_DIR` / `CARGO_TARGET_<triple>_LINKER` / `FLASHDESK_MINGW_DIR` 环境变量覆盖（完整命令见架构文档「三、1. 工具链存放红线」）。
+- **多工作区共享 `CARGO_TARGET_DIR` 防旧缓存**：本机有多个 checkout 共用 `target-flashdesk` 时，切换工作区若发现测试数或行为异常，先 `cargo clean -p desk-app -p base-common -p base-runtime -p protocol -p relay-server -p release-tool -p installer`。
 
 ---
 
-## 2. 十四条不可打破的架构红线（踩坑血泪总结）
-1. **禁止在 GUI 主线程初始化 COM MTA / Media Foundation**：`winit` 依赖 COM STA (`OleInitialize`)，冲突必 panic `RPC_E_CHANGED_MODE`。保留 [crates/desk-app/src/codec/mod.rs](crates/desk-app/src/codec/mod.rs) 中独立线程 `flashdesk-codec-probe` 的隔离机制；安装器创建快捷方式（`IShellLinkW`）同样必须隔离到短生命周期 STA 线程。
-2. **禁止切换回 `eframe` 的 `wgpu` Vulkan 后端**：双显卡 / Intel 核显 Vulkan (`Unrecognized present mode 1000361000`) 会导致整窗黑白色块撕裂与断开后剧烈闪烁。必须保留 [crates/desk-app/Cargo.toml](crates/desk-app/Cargo.toml) 与 [crates/installer/Cargo.toml](crates/installer/Cargo.toml) 中的 `features = ["default_fonts", "glow"]`。
-3. **保持单文件零外部 DLL**：保留 [.cargo/config.toml](.cargo/config.toml) `CXXSTDLIB = ""` 与 `build.rs` 静态组链接，每次改动后必须用 `objdump -p` 对**所有**发布 EXE（含基座、安装器、发版 CLI）确认零 `libstdc++-6.dll` / `libwinpthread-1.dll` / `libgcc_s_seh-1.dll`。
-4. **保留三层抓屏降级与异步编解码保护**：
-   - `capture/dxgi.rs`：`IDXGIOutput5::DuplicateOutput1` → `IDXGIOutput1::DuplicateOutput` → `GdiSingleCapturer`（`BitBlt` + 光标）。
-   - `codec/mf_common.rs`：异步 MFT 只能走带超时的 `poll_event_until`，禁止无超时 `GetEvent(Default::default())`；`probe_capabilities` 必须用 640×360 真实帧探活出流。
-   - 沙箱 `run_command` 桌面无画面权限（`0x80070005` / `0x80070006`）属于正常安全边界，`--self-test` 已自动退回 1080p 合成帧，严禁试图绕出沙箱桌面。
-5. **中转服务端路由与超时顺序不可倒退**：[crates/relay-server/src/state.rs](crates/relay-server/src/state.rs) 必须用 `.rev().find(|e| e.accept_incoming)` 优先投递给最新活跃连接；修改中转端后需重新交叉编译并同步更新 `deploy\flashdesk-relay-linux-x86_64` 与提示用户升级服务端。
-6. **`deploy/deploy-relay.sh` 必须严格保持 LF（0 个 `\r` 字节）**，修改后用 `D:\Git\bin\bash.exe -n` 校验。
-7. **严禁将 `read_frame` / `NoiseReader::recv_msg` 直接放进 `tokio::select!`**：两者均非 cancel-safe，竞争就绪会丢弃半帧 TCP 字节并破坏 Noise nonce（导致键鼠失灵与断线假死）；必须保留独立 reader task + 取消安全 `mpsc::channel` 隔离设计。
-8. **视频背压只能发生在抓屏/编码之前，禁止“编完再丢、丢了补关键帧”**（坑 #16）：被控端先 `video_tx.try_reserve()` + `FlowController::can_send()` 再抓屏编码；主控端解码队列禁止丢帧（`send().await`），积压时批量解码、只转最新一帧；关键帧请求两端都限频 ≥ 1s。否则 5M 中转上必然出现关键帧风暴（2K IDR 100–300 KB）。
-9. **帧确认 `FrameAck` 必须走视频连接的反向**（不走控制通道，否则会排在剪贴板大图/键鼠后面把流控闸门卡死）；`ControlMsg` / 协议枚举的新变体**只能追加到末尾**（bincode 按变体序号编码，`protocol` 有 `control_msg_variant_indices_are_stable` 单测守护）。
-10. **中转端交互通道（Control/Video）保持小缓冲**：`copy_bidirectional` 32 KB + Linux `TCP_NOTSENT_LOWAT` 16 KB；只有 File / Update 通道用 512 KB。改动抓屏/编解码/传输/流控后必须跑 `flashdesk.exe --link-bench`（见第 3 节）。
-11. **严格保持轻量基座隔离（`base-common` / `base-runtime`）**：基座 crate 严禁引入 `tokio`、`snow`、`ed25519-dalek`、`eframe`、`openh264` 或 `protocol`，保证基座体积极简且几乎永不改动；一切联网更新、差量合成与验签都在核心版本槽 `flashdesk-core.exe` 中完成；安装器绝不默认安装虚拟显示器驱动（VDD）。
-12. **严禁在已经创建过 D3D/DXGI 对象的线程上 `SetThreadDesktop`（`sync_thread_to_input_desktop()`）**（坑 #22）：这样的线程换桌面后 DXGI 复制永远 `ACCESS_LOST`，锁屏/解锁后画面冻住直到重连。agent 模式抓屏跟随 `Default` ↔ `Winlogon` 只能靠 [crates/desk-app/src/capture/mod.rs](crates/desk-app/src/capture/mod.rs) 的 `DesktopBoundCapturer` 换新线程（先挂桌面、再碰 D3D）；`DxgiSingleCapturer::rebuild()` 不得切桌面。改动抓屏/桌面切换后必须在普通交互桌面跑 `desktop_switch_e2e`（见 [docs/TESTING.md](docs/TESTING.md) §1）。
-13. **不用 `windows` 0.58 里「用只读指针传写入缓冲区」的封装**（坑 #23）：调用会写调用方缓冲区的 Win32 API 前，先看封装源码；参数是 `.as_ptr()` / `as_deref()…as_ptr()` 的（如 `GetKeyboardState`、`GetVolumeInformationW`、`GetWindowTextW`、`QueryServiceStatusEx`、`SHGetFolderPathW`），改在 [crates/desk-app/src/win32_raw.rs](crates/desk-app/src/win32_raw.rs) 自行声明 `*mut` 参数。FFI 读缓冲区相关的测试必须 `cargo test --release` 也跑一遍（Debug 会掩盖这类问题）。
-14. **每帧 / 高频路径禁止新建线程**（坑 #24）：在用户的 NVIDIA 机器上，界面进程每新建一个线程就漏约 70 KB；像素转换原先每帧 `std::thread::scope` 开 7 个线程，远控约 1 小时内存耗尽、主控端无提示闪退。并行工作一律放进常驻线程池（转换走 [crates/desk-app/src/codec/mod.rs](crates/desk-app/src/codec/mod.rs) 的 `convert_pool()` / rayon），不要再用 `thread::scope` / `thread::spawn` 做逐帧并行。
+## 3. 不可打破的核心架构红线
+
+1. **禁止在 GUI 主线程初始化 COM MTA / Media Foundation**：`winit` 依赖 COM STA，冲突必 panic `RPC_E_CHANGED_MODE`。保留 [codec/mod.rs](crates/desk-app/src/codec/mod.rs) 独立线程 `flashdesk-codec-probe` 与安装器短生命周期 STA 线程（`IShellLinkW`）。
+2. **禁止切回 `eframe` 的 `wgpu` Vulkan 后端**：必须保留 `desk-app` 与 `installer` 的 `features = ["default_fonts", "glow"]`，防止双显卡 / Intel 核显撕裂闪烁。
+3. **保持单文件零外部 MinGW DLL 与 `.rsrc` 图标**：保留 `.cargo/config.toml` `CXXSTDLIB = ""`、`build.rs` 静态组链接及纯 ASCII `OUT_DIR` 调 `windres`；改依赖或打包后必用 `objdump -p/-h` 审计所有发布 EXE。
+4. **保留三层抓屏降级与异步 MFT 超时保护**：`DuplicateOutput1 → DuplicateOutput → GdiSingleCapturer`；异步 MFT 只走带超时 `poll_event_until`，禁无超时 `GetEvent`；沙箱 `0x80070005/6` 属于正常安全边界，`--self-test` 自动退回 1080p 合成帧，严禁绕出沙箱。
+5. **中转端路由与缓冲不可倒退**：[relay-server/src/state.rs](crates/relay-server/src/state.rs) 必须 `.rev().find(|e| e.accept_incoming)` 优先投最新连接；交互通道（Control/Video）保持 32 KB + Linux `TCP_NOTSENT_LOWAT` 16 KB，仅 File/Update 用 512 KB；改中转端需重编 Linux 静态产物并提醒升级服务器。
+6. **`deploy/deploy-relay.sh` 严格保持 LF（0 个 `\r`）**，改后用 `bash -n` 校验；绝不自动修改生产宿主机 `nftables`（检测到拦截仅输出手动登记指引并返回非零）。
+7. **严禁把 `read_frame` / `NoiseReader::recv_msg` 直接放进 `tokio::select!` 或 `tokio::time::timeout`**：均非 cancel-safe，取消会丢半帧并破坏 Noise nonce；必须由独占后台 reader task（如 `SafeFileReader`）经 `mpsc::channel` 转递，超时后必须丢弃旧隧道重连。
+8. **视频背压只能在抓屏/编码前发生**：先 `video_tx.try_reserve()` + `FlowController::can_send()` 再抓屏编码，已编码帧永不丢；主控解码队列不丢帧（积压时批量解码只转最新帧）；关键帧请求两端限频 ≥ 1s。
+9. **帧确认走视频反向 & 协议枚举只允许尾部追加**：`FrameAck` 必须走视频连接反向；`bincode` 协议枚举（`ControlMsg` / `InputEvent` / `FileMsg` / `relay` 枚举）**只能尾部追加**，受 4 个 `*_variant_indices_are_stable` 单测守护。
+10. **保持轻量基座隔离与零默认 VDD**：`base-common` / `base-runtime` 严禁引入 `tokio`、`snow`、`ed25519-dalek`、`eframe`、`openh264` 或 `protocol`；若改动 `base-common` / `base-runtime` / `installer`，需同步重打 `FlashDesk-Setup.exe`；安装器绝不默认装 VDD。
+11. **严禁在已创建 D3D/DXGI 对象的线程上 `SetThreadDesktop`**：agent 模式抓屏跟随 `Default ↔ Winlogon` 只能靠 [capture/mod.rs](crates/desk-app/src/capture/mod.rs) `DesktopBoundCapturer` 换新线程；`SetThreadDesktop(h)` 后切勿立刻 `CloseDesktop(h)`（必报 `ERROR_BUSY` 泄漏句柄，须切走后再关旧句柄）。改抓屏/桌面切换后须在普通交互桌面跑 `desktop_switch_e2e`。
+12. **禁用 `windows` 0.58 只读 `.as_ptr()` 写入缓冲区封装**：写调用方缓冲区的 Win32 API 须先查封装源码，改走 [win32_raw.rs](crates/desk-app/src/win32_raw.rs) 或 [base-common](crates/base-common/src/lib.rs) 的 `*mut` 声明，并加跑 `cargo test -p desk-app --release`。
+13. **高频/每帧路径禁止新建线程**：并行转换走 [codec/mod.rs](crates/desk-app/src/codec/mod.rs) 常驻 `convert_pool()`，剪贴板走单常驻重试 worker，严禁每帧 `thread::scope` / `thread::spawn`（NVIDIA GUI 进程每线程漏 ~70 KB）。
+14. **GUI 与托盘/服务契约**：UI 线程禁直接查 SCM/SetupAPI/防火墙/网卡（走 [ui/sysinfo.rs](crates/desk-app/src/ui/sysinfo.rs) 快照）；GUI 是否让权以 `agent_healthy()` + `service_config_matches()` 为唯一依据；独立文件传输子窗标题**严禁包含 `"FlashDesk"`**（防命中 `tray::find_main_window_hwnd`）；关机 `WM_ENDSESSION` 路径禁调 `stop_service_for_app_exit()`。
 
 ---
 
-## 3. 修改后的标准编译、打包与验收命令
+## 4. 最小验收入口
 
-> 完整测试步骤（含 `--link-bench` 输出解读与真机联调清单）见 [docs/TESTING.md](docs/TESTING.md)，发版与补丁推送见 [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md)。**项目目录与 Rust 工具链/编译输出是分开的**：工具链在 `D:\Rust`，编译产物在 `D:\Rust\target-flashdesk`（不在项目里），项目的 `target\release\` 只是复制过去的发布副本；写命令时用明确路径，不要假设产物或工具链在项目目录内。
+> 完整构建产物同步、`build-setup`、`objdump` 零 DLL/`.rsrc` 审计、`--link-bench` 指标解读与真机清单见 [docs/TESTING.md](docs/TESTING.md)；跨机 OTA 发版见 [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) §七。
 
 ```powershell
-# 1. 全量测试 + Windows Release + Linux 静态 Relay 交叉编译
-$env:RUSTUP_HOME = "D:\Rust\rustup"; $env:CARGO_HOME = "D:\Rust\cargo"
-$env:PATH = "D:\Rust\cargo\bin;D:\Rust\mingw64\bin;$env:PATH"
-cargo test --workspace
+# 全量单测（务必带 --test-threads=1 防内存测试并发假失败；勿单独跑 cargo test -p protocol）
+cargo test --workspace -- --test-threads=1
+
+# 涉及 Win32 FFI / 抓屏 / 编解码时必加跑 Release 单测
+cargo test -p desk-app --release -- --test-threads=1
+
+# Release 构建 + Linux 静态中转（改中转时）
 cargo build --release --workspace
 cargo build --release -p relay-server --target x86_64-unknown-linux-musl
-
-# 2. 构建独立图形化安装包 FlashDesk-Setup.exe 并同步发布产物（先确保未运行旧 target\release\flashdesk.exe）
-D:\Rust\target-flashdesk\release\flashdesk-release.exe build-setup `
-  --stub D:\Rust\target-flashdesk\release\flashdesk-setup-stub.exe `
-  --svc D:\Rust\target-flashdesk\release\flashdesk-svc.exe `
-  --launcher D:\Rust\target-flashdesk\release\flashdesk-launcher.exe `
-  --uninstall D:\Rust\target-flashdesk\release\flashdesk-uninstall.exe `
-  --core D:\Rust\target-flashdesk\release\flashdesk.exe `
-  --version 0.1.1 `
-  --out target\release\FlashDesk-Setup.exe
-Copy-Item "D:\Rust\target-flashdesk\release\flashdesk.exe" "target\release\flashdesk.exe" -Force
-Copy-Item "D:\Rust\target-flashdesk\release\flashdesk-relay.exe" "target\release\flashdesk-relay.exe" -Force
-Copy-Item "D:\Rust\target-flashdesk\release\flashdesk-release.exe" "target\release\flashdesk-release.exe" -Force
-Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-relay" "deploy\flashdesk-relay-linux-x86_64" -Force
-Copy-Item "D:\Rust\target-flashdesk\x86_64-unknown-linux-musl\release\flashdesk-relay" "target\release\flashdesk-relay-linux-x86_64" -Force
-
-# 3. PE、.rsrc 图标节与 zero-DLL 审计（注意先进入纯 ASCII 相对路径目录再调 objdump）
-Push-Location D:\Rust\target-flashdesk\release
-foreach ($b in @("flashdesk.exe","flashdesk-svc.exe","flashdesk-launcher.exe","flashdesk-uninstall.exe","flashdesk-setup-stub.exe","flashdesk-release.exe","flashdesk-relay.exe")) {
-    D:\Rust\mingw64\bin\objdump.exe -p ".\$b" | Select-String "Subsystem|DLL Name"
-    D:\Rust\mingw64\bin\objdump.exe -h ".\$b" | Select-String "\.rsrc"
-}
-Pop-Location
-Push-Location target\release
-D:\Rust\mingw64\bin\objdump.exe -p .\FlashDesk-Setup.exe | Select-String "Subsystem|DLL Name"
-D:\Rust\mingw64\bin\objdump.exe -h .\FlashDesk-Setup.exe | Select-String "\.rsrc"
-Pop-Location
-
-> 注：各 crate 的 `build.rs` 编译 PE 图标时，务必先把 `assets/flashdesk.ico` 复制到纯 ASCII 的 `OUT_DIR` 再调 `windres.exe`（规避 Pitfall #2 中文路径问题），并通过 `cargo:rustc-link-arg-bins` 链接资源对象。
-
-# 4. 无 MinGW 洁净环境验证 GUI 启动与 --self-test
-$env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'mingw') -and ($_ -notmatch 'Rust\\cargo') }) -join ';'
-Start-Process -FilePath .\target\release\flashdesk.exe -ArgumentList "--self-test" -Wait -PassThru
-
-# 5. 5M 中转端到端基准（真实编解码 + 流控，合成桌面 + 限速代理；退出码 0 = PASS）
-.\target\release\flashdesk.exe --link-bench | Out-String
 ```

@@ -1,14 +1,14 @@
 # FlashDesk 测试指南
 
-改动抓屏、编解码、传输或流控之后，按本文从上到下测一遍：
+改动抓屏、编解码、传输、流控或安装基座之后，按本文对应环节验收（无需每次全量重跑，非跨模块改动默认只测改动面）：
 
 1. 自动化测试
-2. Release 编译与打包审计
-3. `--self-test`
+2. Release 编译、打包与 PE/零 DLL 审计
+3. `--self-test` 与安装器静默闭环
 4. `--link-bench` 端到端基准
 5. 真机联调
 
-背景与设计见 [ARCHITECTURE_AND_PITFALLS.md](ARCHITECTURE_AND_PITFALLS.md) 坑 #16，红线见 [AGENTS.md](../AGENTS.md)。
+核心架构与工具链见 [ARCHITECTURE.md](ARCHITECTURE.md)，历史排错见 [PITFALLS.md](PITFALLS.md)，核心红线见 [AGENTS.md](../AGENTS.md)。
 
 ---
 
@@ -16,19 +16,19 @@
 
 | 目录 | 放什么 | 本文变量 |
 |---|---|---|
-| **项目目录** | 源码 + git 仓库，可在任意位置（例如 `E:\Antigravity项目\flashdesk`） | `$Proj` |
+| **项目目录** | 源码 + git 仓库，可在任意位置（例如 `C:\Projects\flashdesk`） | `$Proj` |
 | **Rust 工具链** | `D:\Rust\rustup`、`D:\Rust\cargo`、`D:\Rust\mingw64` | — |
 | **编译输出** | `D:\Rust\target-flashdesk`，由 `.cargo\config.toml` 的 `target-dir` 指定，**不在项目目录里** | `$Out` |
 
-- 刚编译出来的程序在 `$Out\release\`：`flashdesk.exe`、`flashdesk-relay.exe`。Linux 中转端在 `$Out\x86_64-unknown-linux-musl\release\flashdesk-relay`。
-- 项目里的 `target\release\` 和 `deploy\` 只放**复制过去**的发布副本（第 2 步）。
-- `objdump` 不认中文路径：审计直接对 `$Out\release\` 里的文件做，那是纯 ASCII 路径。
-- 机器没有 `D:` 盘时，工具链可以装在别处（如 `C:\Rust`），用环境变量覆盖，**不要改配置文件**。做法见架构文档「三、1. 工具链存放红线」。
+- 刚编译出来的程序在 `$Out\release\`：`flashdesk.exe`、`flashdesk-relay.exe`、`flashdesk-release.exe` 及基座/安装器 stub。Linux 中转端在 `$Out\x86_64-unknown-linux-musl\release\flashdesk-relay`。
+- 项目里的 `target\release\` 和 `deploy\` 只放**复制过去**的发布副本（已 gitignore，不入库）。
+- `objdump` / `dlltool` / `windres` 不认中文路径：审计直接对 `$Out\release\`（或 `Push-Location` 后传相对路径）执行。
+- 机器没有 `D:` 盘时，工具链可装到纯 ASCII 目录（如 `C:\Rust`），用环境变量覆盖，**不要改 `.cargo\config.toml`**（完整覆盖命令见 [ARCHITECTURE.md](ARCHITECTURE.md) §四）。
 
 ### 每次打开 PowerShell 先执行
 
 ```powershell
-$Proj = "E:\Antigravity项目\flashdesk"   # ← 改成你的项目目录
+$Proj = "<你的项目路径>"   # 例如 C:\Projects\flashdesk
 $Out  = "D:\Rust\target-flashdesk"
 $env:RUSTUP_HOME = "D:\Rust\rustup"
 $env:CARGO_HOME  = "D:\Rust\cargo"
@@ -36,29 +36,35 @@ $env:PATH = "D:\Rust\cargo\bin;D:\Rust\mingw64\bin;$env:PATH"
 Set-Location $Proj
 ```
 
-> `cargo` 必须在项目目录里运行，才能读到项目的 `.cargo\config.toml`，产物才会进 `$Out`。
+> - `cargo` 必须在项目目录里运行，才能读到项目的 `.cargo\config.toml`。
+> - 若本机有多个 checkout/worktree 共用同一 `CARGO_TARGET_DIR`，切换工作区发现测试数或行为异常时，先 `cargo clean -p desk-app -p base-common -p base-runtime -p protocol -p relay-server -p release-tool -p installer` 防 mtime 假缓存（见 [PITFALLS.md](PITFALLS.md) 坑 #28）。
 
 ---
 
 ## 1. 自动化测试
 
 ```powershell
-cargo test --workspace
+# 务必带 --test-threads=1，避免 win32_raw 内存增长单测与 Noise 大缓冲测试并发释放引发偶发假失败
+# 勿单独执行 cargo test -p protocol（其测试依赖 workspace 注入的 tokio 特性）
+cargo test --workspace -- --test-threads=1
 ```
 
-预期共 **118 项全部 ok**（另有 2 项 ignored，见下方「锁屏 / 解锁端到端」）。改动 Win32 FFI（缓冲区读写、`unsafe` 状态探测）后，再用 Release 跑一遍 desk-app，Debug 会掩盖这类未定义行为（坑 #23）：
+改动 Win32 FFI（缓冲区读写、`unsafe` 状态探测）或抓屏/输入后，必须再跑一遍 Release 单测——Debug 会掩盖 `.as_ptr()` 只读指针 UB（[PITFALLS.md](PITFALLS.md) 坑 #23）：
 
 ```powershell
-cargo test -p desk-app --release
+cargo test -p desk-app --release -- --test-threads=1
 ```
 
-| 测试集 | 数量 | 覆盖内容 |
-|---|---|---|
-| desk-app | 86 | `net::flow` 的 5M 链路仿真；颜色转换与旧标量实现逐字节一致；缩放与分辨率上限；精确等待；基准标记块；文件传输；剪贴板；远控键盘快捷键转发（Ctrl+C/V/X 等被 egui 吞掉的按下，坑 #21）；锁定键同步；剪贴板文字大小上限；托盘与单实例；已吊销设备删除与黑名单保留；DXGI 无首帧时 GDI 垫底（坑 #22）；win32_raw 的 Win32 调用读回真实值（卷标 / 窗口标题 / 服务状态，坑 #23） |
-| protocol | 15 | `control_msg_variant_indices_are_stable` 与 `relay_enum_variant_indices_are_stable`；`FLDP` 二进制差量与压缩往返；更新清单 Ed25519 验签与 semver |
-| base-common | 8 | 安装布局探测；原子 JSON 写；`SwitchRequest` 与 15s 看门狗转正/回滚拉黑；旧版本槽清理；`SERVICE_INTERACTIVE_CONTROL_SDDL`；图标 RGBA 绘制 |
-| relay_e2e | 7 | 中转端端到端（含 `UpdateChannel` 根签发布/分块下载与 `CheckUpdateNow` 远程触发） |
-| release-tool | 2 | `pack` 差量生成/清单签名与 `build-setup` 载荷提取校验 |
+各 crate 测试覆盖重点（随迭代增长，不写死固定总数，预期全部 `ok`，另有 2 项硬件/桌面切换测试默认 `ignored`）：
+
+| 测试集 | 覆盖内容 |
+|---|---|
+| `desk-app` | `net::flow` 5M 链路仿真；颜色转换与标量一致性、常驻 rayon 线程池复用；缩放与分辨率上限；精确等待；基准标记块；文件传输（断点续传、文件夹递归扫描、锁定文件读错不挂起、旧版降级）；剪贴板（单常驻重试 worker、大小上限）；远控键盘快捷键转发与锁定键同步；可拖动工具栏与独立文件传输子窗焦点隔离；托盘与单实例；UAC 切换防黑屏/防粘键/句柄释放/配置全字段比对；`win32_raw` 真实值读回 |
+| `protocol` | `relay` / `InputEvent` / `ControlMsg` / `FileMsg` 4 组枚举索引稳定性守护；`FLDP` 二进制差量与压缩往返；更新清单 Ed25519 验签与 semver |
+| `base-common` | 安装布局探测；原子 JSON 写；`SwitchRequest` 与 15s 看门狗转正/回滚拉黑；旧版本槽清理；服务/共享配置 ACL；Windows 防火墙规则参数与解析；安全 `*mut` Win32 FFI；图标 RGBA 绘制 |
+| `base-runtime` | 基座服务与卸载辅助逻辑 |
+| `relay-server` (`relay_e2e`) | 中转端端到端（含多轮断线重连并发、最新连接优先路由、`UpdateChannel` 根签发布/分块下载与 `CheckUpdateNow` 远程触发） |
+| `release-tool` | `pack` 差量生成/清单签名、`build-setup` 载荷提取校验、独立本地配置与跨节点自动拉取线上基线算增量 |
 
 ### 锁屏 / 解锁端到端（改动抓屏或桌面切换后必跑，坑 #22）
 
@@ -69,11 +75,11 @@ $env:FLASHDESK_DESKTOP_SWITCH_E2E = "1"
 cargo test -p desk-app --release desktop_switch_host_session -- --ignored --nocapture --test-threads=1
 ```
 
-预期输出含 `[switch-e2e] PASS`，21 个步骤全部 ok：会话中锁 / 解锁 3 轮、锁屏状态下新建连接后解锁；`live while locked`（锁屏画面上的变化能到达主控端）和 `live after unlock`（解锁后的变化能到达主控端）必须 ok——只看单帧会被旧线程的过渡帧蒙过去。还会打印一行 agent 路径稳态帧率。旧代码在这里有 17 项失败。
+预期输出含 `[switch-e2e] PASS`，21 个步骤全部 ok（含 `live while locked` 与 `live after unlock`）。
 
-> 测试进程如果被强杀，屏幕可能停在洋红色的测试桌面上：按 Ctrl+Alt+Del 再点「取消」即可回到原桌面。
+> 测试进程如果被强杀，屏幕可能停在洋红色的测试桌面上：按 `Ctrl+Alt+Del` 再点「取消」即可回到原桌面。
 
-`FLASHDESK_DISPLAY_OFF_E2E=1` + `display_off` 过滤会关显示器约 5 秒后再连接（结束时注入一次鼠标移动唤醒）；虚拟机上关显示器通常不影响 DXGI，只有在真机上才有意义。两个开关同时打开时务必加 `--test-threads=1`，否则两项会并行互相干扰。
+`FLASHDESK_DISPLAY_OFF_E2E=1` + `display_off` 过滤会关显示器约 5 秒后再连接（结束时注入一次鼠标移动唤醒）；仅在真机有意义。两个开关同时打开时务必加 `--test-threads=1`。
 
 ---
 
@@ -81,12 +87,14 @@ cargo test -p desk-app --release desktop_switch_host_session -- --ignored --noca
 
 ```powershell
 cargo build --release --workspace
+# 若改动中转端，额外交叉编译静态 Linux 中转端：
 cargo build --release -p relay-server --target x86_64-unknown-linux-musl
 ```
 
-打包独立安装器 `FlashDesk-Setup.exe` 并把产物从 `$Out` 复制回项目。先关掉正在运行的旧 `flashdesk.exe`，否则会提示文件被占用。
+打包独立安装器 `FlashDesk-Setup.exe` 并把产物从 `$Out` 复制回项目（先关掉正在运行的旧 `target\release\flashdesk.exe`，将 `<ver>` 替换为 [Cargo.toml](../Cargo.toml) 的 `workspace.package.version`）：
 
 ```powershell
+$Ver = "<ver>"   # 与 Cargo.toml 的 workspace.package.version 保持一致
 New-Item -ItemType Directory -Force "$Proj\target\release" | Out-Null
 & "$Out\release\flashdesk-release.exe" build-setup `
   --stub "$Out\release\flashdesk-setup-stub.exe" `
@@ -94,12 +102,13 @@ New-Item -ItemType Directory -Force "$Proj\target\release" | Out-Null
   --launcher "$Out\release\flashdesk-launcher.exe" `
   --uninstall "$Out\release\flashdesk-uninstall.exe" `
   --core "$Out\release\flashdesk.exe" `
-  --version 0.1.1 `
+  --version $Ver `
   --out "$Proj\target\release\FlashDesk-Setup.exe"
 
 Copy-Item "$Out\release\flashdesk.exe"         "$Proj\target\release\flashdesk.exe" -Force
 Copy-Item "$Out\release\flashdesk-relay.exe"   "$Proj\target\release\flashdesk-relay.exe" -Force
 Copy-Item "$Out\release\flashdesk-release.exe" "$Proj\target\release\flashdesk-release.exe" -Force
+# 改动中转端时同步 Linux 二进制：
 Copy-Item "$Out\x86_64-unknown-linux-musl\release\flashdesk-relay" "$Proj\deploy\flashdesk-relay-linux-x86_64" -Force
 Copy-Item "$Out\x86_64-unknown-linux-musl\release\flashdesk-relay" "$Proj\target\release\flashdesk-relay-linux-x86_64" -Force
 ```
@@ -120,7 +129,7 @@ D:\Rust\mingw64\bin\objdump.exe -h .\FlashDesk-Setup.exe | Select-String "\.rsrc
 Pop-Location
 ```
 
-- GUI 类程序（`flashdesk.exe`、`flashdesk-svc.exe`、`flashdesk-launcher.exe`、`flashdesk-uninstall.exe`、`FlashDesk-Setup.exe`）的 `Subsystem` 必须是 `00000002 (Windows GUI)`，且 `objdump -h` 均需包含非空 `.rsrc` 图标节。
+- GUI/基座程序（`flashdesk.exe`、`flashdesk-svc.exe`、`flashdesk-launcher.exe`、`flashdesk-uninstall.exe`、`FlashDesk-Setup.exe`）的 `Subsystem` 必须是 `00000002 (Windows GUI)`，且 `objdump -h` 均需包含非空 `.rsrc` 图标节。
 - **所有二进制均不能出现** `libstdc++-6.dll`、`libwinpthread-1.dll`、`libgcc_s_seh-1.dll`。
 - `winmm.dll` 是系统库（1 ms 计时精度用），属于正常。
 
@@ -134,7 +143,7 @@ Pop-Location
 $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'mingw') -and ($_ -notmatch 'Rust\\cargo') }) -join ';'
 & "$Out\release\flashdesk.exe" --self-test | Out-String
 
-# 安装器与启动器端到端闭环验证（非提权临时目录模式）
+# 安装器与启动器端到端闭环验证（非提权临时目录模式；改动 installer / base-runtime 后必跑）
 $tmpInst = Join-Path $env:TEMP "flashdesk-setup-verify"
 Remove-Item -Recurse -Force $tmpInst -ErrorAction SilentlyContinue
 Start-Process -FilePath "$Proj\target\release\FlashDesk-Setup.exe" -ArgumentList "--silent --no-service --no-shortcuts --dir `"$tmpInst`"" -Wait -PassThru
@@ -145,14 +154,14 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 预期如下：
 
 - 最后一行是 `=== All Self-Tests PASSED ===`。
-- 第 [5/5] 步打开实时抓屏（`[DXGI]`），然后完成编码、解码往返。
-- 在 NVIDIA 机器上，`Encode backends` 应出现 `MF-Hevc-HW (NVIDIA ...)` 和/或 `MF-H264-HW (...)`。如果只有 `OpenH264-SW`，说明硬件编码没用上。
+- 普通交互桌面第 `[5/5]` 步打开实时抓屏（`[DXGI]`），然后完成编码、解码往返；AI 沙箱桌面退回 1080p 合成帧属正常安全边界（坑 #9）。
+- 在 NVIDIA 机器上，`Encode backends` 应出现 `MF-Hevc-HW (NVIDIA ...)` 和/或 `MF-H264-HW (...)`。
 
 > `flashdesk.exe` 是 GUI 子系统程序，在 PowerShell 里必须加 `| Out-String` 才会等它结束并显示输出。
 
 ---
 
-## 4. 端到端基准 `--link-bench`（最重要）
+## 4. 端到端基准 `--link-bench`（改动抓屏/编解码/传输/流控必跑）
 
 ### 它测什么
 
@@ -162,7 +171,7 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 - 一个模拟国内 5M 中转的限速代理：共享瓶颈、单向延迟、1 秒深缓冲。
 - 真实的主控端会话：解密、解码、转 RGBA。
 
-只有"屏幕"是合成的：一个 60Hz 桌面，依次经过三个阶段。
+只有“屏幕”是合成的：一个 60Hz 桌面，依次经过三个阶段。
 
 | 阶段 | 默认时长（前若干秒为热身，不计入结果） | 模拟什么 |
 |---|---|---|
@@ -170,9 +179,7 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 | `video` | 10 s（前 2 s 热身） | 屏幕中间一大块全动态画面，会打满链路，相当于看视频或玩游戏 |
 | `typing` | 8 s（前 1 s 热身） | 每 150 ms 打一个字，其余静止 |
 
-每帧左上角画有编号标记块，主控端解码后读回编号，就能精确算出**"屏幕出新画面 → 主控端解码完成"**的延迟。
-
-请在**被控端那台机器**（双 2K + NVIDIA）上跑，这样测到的才是真实的硬件编码路径。那台机器不需要装 Rust，把 `flashdesk.exe` 复制过去就能跑。系统服务开着也没关系：基准只用本机回环和随机端口。
+每帧左上角画有编号标记块，主控端解码后读回编号，就能精确算出**“屏幕出新画面 → 主控端解码完成”**的延迟。建议在带硬件编码器的真机上复测。
 
 ### 命令
 
@@ -180,14 +187,14 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 # 默认：1080p60、5 Mbps、码率上限 4000 kbps
 & "$Out\release\flashdesk.exe" --link-bench | Out-String; "exit=$LASTEXITCODE"
 
-# 你的真实分辨率：2K 原生
+# 2K 原生
 & "$Out\release\flashdesk.exe" --link-bench --bench-res 2560x1440 | Out-String; "exit=$LASTEXITCODE"
 
 # 2K 屏 + 1080p 分辨率上限（走 5M 中转的推荐设置）
 & "$Out\release\flashdesk.exe" --link-bench --bench-res 2560x1440 --bench-cap 1080 | Out-String; "exit=$LASTEXITCODE"
 ```
 
-**新旧对比（可选）**：3 Mbps 拥塞链路、8 Mbps 码率上限，模拟中转被别的流量挤占、或者滑块拉得太高。两条各跑一次，看 `video`、`typing` 两个阶段的延迟：
+**新旧对比（可选）**：3 Mbps 拥塞链路、8 Mbps 码率上限：
 
 ```powershell
 # 关闭帧确认 = 旧传输行为（预期延迟堆到 ~2 秒）
@@ -200,25 +207,25 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 
 ### 怎么看输出
 
-- 开头的 `encoders:` 行列出实际用到的编码器。在 NVIDIA 机器上应该是 `MF-Hevc-HW (NVIDIA …)` 之类。
-- 夹在中间的 `[OpenH264] … Warning …` 是软件编码器自己打的提示，可以忽略。
+- 开头的 `encoders:` 行列出实际用到的编码器。在 NVIDIA 机器上应出现 `MF-Hevc-HW (NVIDIA …)` 之类。
+- 夹在中间的 `[OpenH264] … Warning …` 是软件编码器自带提示，可忽略。
 
 每秒一行的表格：
 
 | 列 | 含义 | 期望 |
 |---|---|---|
-| `fps` | 主控端每秒解码帧数 | 接近 60；`typing` 阶段约 26，因为每个字后面会补 3 个冲刷帧，这是设计如此 |
+| `fps` | 主控端每秒解码帧数 | 接近 60；`typing` 阶段约 26（每个字后补 3 个冲刷帧） |
 | `cap/sent` | 被控端每秒抓到的帧 / 发出的帧 | 两数接近，说明编码器没有吞帧 |
 | `recv` | 主控端实际收到的码率 | `video` 阶段接近但不超过链路带宽 |
 | `ABR sent/tgt` | 被控端实际编码码率 / 自适应码率目标 | 硬件编码器应基本跟随目标 |
-| `frame delay` | 被控端测得的"发出 → 主控解码完成"，平均/最大 | 稳定，不随时间增长 |
-| `gate/busy` | 被流控闸门跳过的帧 / 因网络写入忙跳过的帧 | 拥塞时出现，属于正常；一直很大说明链路或主控解码跟不上 |
+| `frame delay` | 被控端测得的“发出 → 主控解码完成”，平均/最大 | 稳定，不随时间增长 |
+| `gate/busy` | 被流控闸门跳过的帧 / 因网络写入忙跳过的帧 | 拥塞时出现属正常；一直很大说明链路或解码跟不上 |
 | `capture` | 抓一帧的耗时，含等待画面更新和颜色转换/缩放 | `typing` 阶段偏大是因为在等画面变化 |
 | `encode` | 编码一帧耗时 | 硬件编码一般只有几 ms，软件编码 10–15 ms |
 | `decode` | 主控端解码 + 转 RGBA 耗时 | 应明显小于 16.7 ms |
-| `latency avg/p95` | 标记块测得的"出画 → 解码完成" | 见下面的判定标准 |
+| `latency avg/p95` | 标记块测得的“出画 → 解码完成” | 见下方判定标准 |
 
-末尾的 `=== Results ===` 汇总三个阶段的帧率和延迟（avg、p50、p95、max），最后一行给出判定，**退出码 0 即 PASS**。默认参数（单向延迟 15 ms）下的标准：
+末尾的 `=== Results ===` 汇总三个阶段的帧率和延迟，**退出码 0 即 PASS**。默认参数（单向延迟 15 ms）下的标准：
 
 | 阶段 | 帧率要求 | p95 延迟要求 |
 |---|---|---|
@@ -226,9 +233,7 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 | video | ≥ 45 fps（0.75 × 目标帧率） | ≤ 230 ms（再放宽 80 ms） |
 | typing | — | ≤ 150 ms |
 
-### 参考数据
-
-2026-11-23 测于 4 vCPU 虚拟机：没有硬件编码器（OpenH264 软件编码 + 微软 H.264 软件解码），被控、主控和代理全挤在同一台机器上。真机配合硬件编码应当不比这差。
+### 参考数据（4 vCPU 虚拟机，OpenH264 软编 + MS H.264 软解，host/viewer/代理同机）
 
 | 场景 | 滚动 fps / p95 | 视频 fps / p95 | 打字 p95 |
 |---|---|---|---|
@@ -255,79 +260,60 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 
 ## 5. 真机联调
 
-### 5.1 更新三处程序
+### 5.1 更新程序
 
-**中转服务器（Linux）**：把 `$Proj\deploy\flashdesk-relay-linux-x86_64` 上传到服务器任意目录（例如 `/tmp/flashdesk/`），在该目录执行下面三条命令。配置文件和部署脚本都不用动。
-
-```bash
-sudo systemctl stop flashdesk-relay
-sudo install -m 755 flashdesk-relay-linux-x86_64 /opt/flashdesk/flashdesk-relay
-sudo systemctl start flashdesk-relay
-```
-
-**主控端**：关掉 FlashDesk，用新的 `flashdesk.exe` 覆盖旧文件，再打开。
-
-**被控端**：
-
-- **装了系统服务**：服务直接运行**安装时那个位置**的 `flashdesk.exe`，正在运行的文件不能覆盖，但可以改名。在那个 exe 所在目录，用**管理员** PowerShell 执行：
-
-  ```powershell
-  Rename-Item .\flashdesk.exe flashdesk.exe.running-old
-  Copy-Item "$Out\release\flashdesk.exe" .\flashdesk.exe    # 或从别处复制来的新版
-  .\flashdesk.exe --restart-service | Out-String
+- **常规核心改动（仅改 `desk-app` / `protocol`）**：使用 `flashdesk-release.exe publish` 推送 OTA（见 [AUTO_UPDATE_AND_INSTALLER.md](AUTO_UPDATE_AND_INSTALLER.md) §七），客户端点击「检查更新」或由主控远程触发更新。**注意**：OTA 切槽重启 `--agent` 后，常驻托盘的旧版 GUI 仍需点顶栏「立即重启更新」或彻底退出重开，双端主页版本号都切到新版才算升级到位（坑 #S3）。
+- **改动基座或安装器（`base-common` / `base-runtime` / `installer`）**：重打 `FlashDesk-Setup.exe` 并在目标机覆盖运行一次安装包。
+- **改动中转服务器（`relay-server`）**：上传 `$Proj\deploy\flashdesk-relay-linux-x86_64` 到服务器并替换重启：
+  ```bash
+  sudo systemctl stop flashdesk-relay
+  sudo install -m 755 flashdesk-relay-linux-x86_64 /opt/flashdesk/flashdesk-relay
+  sudo systemctl start flashdesk-relay
   ```
+- **仅便携模式（未用安装器部署）**：未装服务直接退出并覆盖 `flashdesk.exe`；若以旧便携方式装过服务，在管理员 PowerShell 中将正在运行的 `flashdesk.exe` 改名为 `.running-old`，复制新版后执行 `.\flashdesk.exe --restart-service | Out-String`。
 
-  `flashdesk.exe.running-old` 等下次服务重启后就可以删掉。
-- **没装服务**：关掉程序，直接覆盖 exe。
+### 5.2 设置建议
 
-> 两端都必须是新版，新的流控和自适应码率才会生效。旧版和新版之间也能连上，只是会退回旧的固定码率行为。
-
-### 5.2 设置
-
-- **码率上限**：旧配置里存的是 2500 kbps，升级不会自动改。建议在「设置 → 画面与传输」或远控工具栏「画质」里把「码率上限」调到 **4000** 左右。现在有自适应码率兜底，调高不会再造成排队。
-- **分辨率上限**：2K/4K 屏走 5M 中转时，可以在远控工具栏「画质」或设置里选 **1080p**，每帧数据量会减半。
+- **码率上限**：建议在「设置 → 画面与传输」或远控工具栏「画质」里把「码率上限」调到 **4000** 左右（有 ABR 兜底不会造成排队）。
+- **分辨率上限**：2K/4K 屏走 5M 中转时，可在工具栏「画质」或设置里选 **1080p**。
 
 ### 5.3 看 HUD
 
-默认收起以保持画面简洁，点击顶部工具栏「文件传输」右侧的「**详情**」按钮会在工具栏下方展开统计面板：
+默认收起以保持画面简洁，点击悬浮工具栏「文件传输」右侧的「**详情**」按钮展开统计面板：
 
-- **第一行**：`fps · ms 延迟 · Mbps`。其中「延迟」是控制通道的往返时间（RTT），**量不到画面排队**。
-- **第二行**（两端都是新版才会出现）：`画面 X ms（峰值 Y）· 码率 实际/目标 M · 解码 Z ms · 限流 N 帧`
-  - 「画面」是被控端发出到主控端解码完成的时间，**真正的画面延迟看这个**。
-  - 没有这一行，说明还有一端是旧版。
+- **第一行**：`fps · ms 延迟 · Mbps`（其中「延迟」是控制通道 RTT，量不到视频排队）。
+- **第二行**（双端新版出现）：`画面 X ms（峰值 Y）· 码率 实际/目标 M · 解码 Z ms · 限流 N 帧`——**真正的画面延迟看「画面」**。
 - **最后一行**：远程分辨率 · 编码器 · 编码耗时 · 中转节点。
 
 ### 5.4 场景清单
 
 | 操作 | 预期 |
 |---|---|
-| 滚动长网页、拖动窗口 10 秒以上 | FPS 约 55–60；「画面」约等于「延迟」再加 30–80 ms，**不随时间增长** |
-| 窗口里播放视频 | 自适应码率稳定在链路以下（5M 中转约 4–4.5 Mbps）；画面可以变糊，但不能出现秒级延迟 |
-| 记事本打字、点菜单 | 立刻出现（< 0.1 s），不再"隔一下才变" |
-| 工具栏「画质」里切换 1080p / 原始分辨率 | 短暂刷新一下，然后流畅 |
-| 远端选中文字按 Ctrl+C，回到本机 Ctrl+V | 本机粘贴出远端的文字（Ctrl+X、Ctrl+Insert 同理） |
-| 本机复制文字，在远端按 Ctrl+V（Shift+Insert 同理） | 远端粘贴出本机的文字；**连接前**复制的文字（≤ 256 KiB）连上后也能直接粘贴 |
-| 本机复制一张小图片，在远端支持图片的程序里 Ctrl+V | 远端粘贴出图片 |
-| 复制一张大截图（剪贴板图片） | 键鼠可能卡几秒，**这是已知遗留问题，尚未修复**（见架构文档「五、后续方向」） |
-| 会话中在被控端按 Win+L（或工具栏发 Ctrl+Alt+Del）锁屏，再在远端输入密码解锁（被控端需运行系统服务） | 锁屏界面 < 1 s 出现；解锁后 < 1 s 回到桌面并能正常操作，**不需要断开重连**（坑 #22）。重复 3 次 |
-| 被控端锁屏后等 2 分钟以上（显示器已自动熄灭），再从主控端发起连接 | 能连上（可能先是黑屏或旧锁屏画面），动一下鼠标后显示锁屏界面，可输入密码解锁 |
-| 触发被控端 UAC 弹窗（以管理员身份运行任意程序） | 画面切到 UAC 安全桌面，可点「是/否」，关闭后画面回到桌面 |
+| 滚动长网页、拖动窗口 10 秒以上 | FPS 约 55–60；「画面」约等于「延迟」+ 30–80 ms，**不随时间增长** |
+| 窗口里播放视频 | ABR 稳定在链路以下（5M 中转约 4–4.5 Mbps）；允许降画质，不出现秒级延迟 |
+| 记事本打字、点菜单 | 立刻响应（< 0.1 s） |
+| 拖动顶部悬浮工具栏到任意位置 / 双击手柄 | 工具栏平滑移动且不向远端泄漏点击；弹框与 HUD 自动防遮挡翻转；双击手柄复位 |
+| 打开「文件传输」独立窗口，切到主窗或桌面再切回 | 非置顶普通窗口（点桌面可退后）；子窗激活时不向远端泄漏按键；支持本地↔远程文件夹递归互拖、Ctrl/Shift 多选、新建目录；下载被占用/不可读文件时及时报错且可继续传输其他文件 |
+| 工具栏「画质」里切换 1080p / 原始分辨率 | 短暂刷新后恢复流畅 |
+| 远端 `Ctrl+C` / 本机 `Ctrl+V` 双向复制文字与小图片 | 双向粘贴正常；**连接前**复制的文字（≤ 256 KiB）连上后可直接粘贴 |
+| 复制一张大截图（剪贴板图片） | 键鼠可能短暂卡顿，**属已知架构遗留**（见 [backlog.md](backlog.md)） |
+| 会话中按 `Win+L`（或发 `Ctrl+Alt+Del`）锁屏再输入密码解锁（SYSTEM 服务） | 锁屏与解锁画面均 < 1 s 跟随，**不需要断开重连**（坑 #22）。重复 3 次 |
+| 触发被控端 UAC 弹窗（如管理员打开 PowerShell）并关闭 | 切入安全桌面可点「是/否」，切回 `Default` 桌面**不黑屏**、不卡键/粘左键、不常驻黄色 UIPI 误报横幅，UAC 期间复制的剪贴板切回后正常送达（坑 #27） |
+| 被控端锁屏熄屏 2 分钟后再发起连接 | 能连上（可能先黑屏或旧锁屏），动鼠标后唤醒显示锁屏并可解锁 |
+| 局域网直连（TCP `19444` 或改端口）及 OTA 升级后直连 | 开启直连或改端口自动放行防火墙规则 `FlashDesk Direct TCP`，OTA 切槽后局域网直连仍通（坑 #28） |
 
-> 剪贴板没同步时，看两端日志里的 `clipboard: sending local … to peer` / `clipboard: applied … from peer`（只记类型和字节数，不记内容）和 `apply remote clipboard failed`，就能判断卡在哪一端。
->
-> 锁屏 / 解锁画面不跟随时，看被控端 `C:\ProgramData\FlashDesk\flashdesk-agent.log` 里的 `input desktop changed 'Default' -> 'Winlogon'; moving capture to a new thread`、`capture worker started on desktop …`、`DXGI duplication of … lost` 和 `no DXGI frame … after 500ms`。
+> 排障日志线索：
+> - 剪贴板：查 `clipboard: sending local …` / `clipboard: applied …` / `local clipboard busy/locked`（只记类型与字节数，不记内容）。
+> - 锁屏/UAC 切桌面：查被控端 `C:\ProgramData\FlashDesk\flashdesk-agent.log` 中的 `input desktop changed`、`capture worker started on desktop`、`DXGI duplication of … lost`。
 
 ---
 
 ## 6. 出问题时请收集
 
-1. **HUD 截图**：点击顶部工具栏「详情」展开的统计面板，所有行都要。
-2. **主控端日志**：配置文件同目录的 `flashdesk.log`。
+1. **HUD 截图**：点击工具栏「详情」展开的全部统计行。
+2. **主控端日志**：`%USERPROFILE%\.flashdesk\flashdesk.log`（或便携目录同级 `flashdesk.log`）。
 3. **被控端日志**：
-   - 服务模式：`C:\ProgramData\FlashDesk\flashdesk-agent.log`。
-   - GUI 被控：exe 同目录的 `flashdesk.log`。
-4. **基准输出**：被控端那台机器上第 4 步 `--link-bench` 的完整输出。
-5. **锁屏时连不上**（坑 #22 现象 ②）：记下发起连接的时间、被控端锁屏了多久、显示器是否已熄灭，然后在被控端 `flashdesk-agent.log` 里按时间找：
-   - 没有 `host session started` → 会话根本没建起来（被控端进程被挂起 / 网络待机 / 中转路由问题），不是抓屏问题；
-   - 有 `host session started`、`capture worker started on desktop 'Winlogon'`，随后出现 `no DXGI frame from … after 500ms` → 熄屏导致 DXGI 不出帧，新版应已用 GDI/黑帧垫底并能连上，动鼠标唤醒；
-   - 有 `抓屏初始化失败` 或 `未检测到任何可用的活动显示器` → 熄屏时显示输出被移除，需要另外处理。
+   - 服务模式：`C:\ProgramData\FlashDesk\flashdesk-agent.log` 及 `<InstallDir>\logs\base-service.log`（提权操作报错另见 `C:\ProgramData\FlashDesk\flashdesk-elevated.log`）。
+   - GUI 被控：`%USERPROFILE%\.flashdesk\flashdesk.log`。
+4. **基准输出**：被控端机器第 4 步 `--link-bench` 完整输出。
+5. **锁屏连不上**：记录连接时间、锁屏时长与显示器是否熄灭，在 `flashdesk-agent.log` 按时间定位是否出现 `host session started`、`capture worker started on desktop 'Winlogon'`、`no DXGI frame … after 500ms` 或 `抓屏初始化失败`。

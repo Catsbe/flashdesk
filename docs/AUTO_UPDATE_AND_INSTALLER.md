@@ -75,14 +75,14 @@ C:\ProgramData\FlashDesk\
 
 | 模块 / 产物 | Crate | 职责摘要 |
 | :--- | :--- | :--- |
-| **`base_common`** | `crates/base-common` | 共享纯数据结构（`InstallState`、`SwitchRequest`、`AgentStatus`、`UpdateStatusSnapshot`、`UpdateIpcRequest`、`SetupPayloadManifest`）、安装布局探测、原子写 JSON（`MoveFileExW`）、ToolHelp 进程存活探测、IPC 目录与服务交互启停 ACL 授权（`SERVICE_INTERACTIVE_CONTROL_SDDL`）、图标 RGBA 绘制（`build_app_icon_rgba`）、15 秒看门狗与版本清理纯状态机 |
-| **`flashdesk-svc.exe`** | `crates/base-runtime` | 注册并运行 `FlashDeskService`（Session 0）：启用 `SeTcbPrivilege` 并通过主令牌/回退 `winlogon.exe` 令牌拉起当前槽位 `versions\<active>\flashdesk-core.exe --agent`；监控 `switch_request.json` 与 `active_sessions == 0` 连续 10 秒空闲切槽；执行 15 秒崩溃看门狗与自动回滚；监听 `SERVICE_CONTROL_PRESHUTDOWN` / `POWEREVENT` (`PBT_APMSUSPEND` 等) / `SESSIONCHANGE` (`WTS_SESSION_LOGOFF` 等) 与 Win32 Event 秒级唤醒，在关机/休眠/快速启动注销阶段立即终止并暂停拉起 `--agent`，并在停止时清理 `agent.status.json` |
+| **`base_common`** | `crates/base-common` | 共享纯数据结构（`InstallState`、`SwitchRequest`、`AgentStatus`、`UpdateStatusSnapshot`、`UpdateIpcRequest`、`SetupPayloadManifest`）、安装布局探测、原子写 JSON（`MoveFileExW`）、ToolHelp 进程存活探测、IPC/共享配置/公共上传目录 ACL 与服务交互启停授权（`SERVICE_INTERACTIVE_CONTROL_SDDL` / `SHARED_CONFIG_WRITABLE_SDDL` / `PUBLIC_UPLOAD_FILE_SDDL`）、Windows 防火墙按端口入站规则自动维护（`FlashDesk Direct TCP`）、安全 `*mut` Win32 FFI（`query_service_current_state` / `shell_folder_path`）、图标 RGBA 绘制（`build_app_icon_rgba`）、15 秒看门狗与版本清理纯状态机 |
+| **`flashdesk-svc.exe`** | `crates/base-runtime` | 注册并运行 `FlashDeskService`（Session 0）：启用 `SeTcbPrivilege` 并通过主令牌/回退 `winlogon.exe` 令牌拉起当前槽位 `versions\<active>\flashdesk-core.exe --agent`；监控 `switch_request.json` 与 `active_sessions == 0` 连续 10 秒空闲切槽并同步维护直连防火墙规则；执行 15 秒崩溃看门狗与自动回滚；监听 `SERVICE_CONTROL_PRESHUTDOWN` / `POWEREVENT` (`PBT_APMSUSPEND` 等) / `SESSIONCHANGE` (`WTS_SESSION_LOGOFF` 等) 与 Win32 Event 秒级唤醒，在关机/休眠/快速启动注销阶段立即终止并暂停拉起 `--agent`，并在停止时清理 `agent.status.json` |
 | **`FlashDesk.exe`** | `crates/base-runtime` | 桌面入口启动器：读取 `state.json` 解析可用核心版本（优先 `active`，缺失回退 `previous_good` 或最高版本目录），原样透传所有命令行参数启动 `flashdesk-core.exe`（无参双击立即脱离返回；带参数则等待子进程返回其退出码）；内置多分辨率 `assets/flashdesk.ico` PE 图标资源 |
-| **`flashdesk-uninstall.exe`** | `crates/base-runtime` | Windows 卸载器：支持 `--silent [--purge-data] --dir <DIR>` 与交互确认弹窗；提权后停止并删除 `FlashDeskService`、结束运行中的核心进程、移除桌面/开始菜单快捷方式及 `Uninstall\FlashDesk` 注册表项，默认保留 `.flashdesk` 与 `ProgramData`，延迟 2 秒清理安装目录 |
-| **`flashdesk-core.exe`** (`flashdesk.exe`) | `crates/desk-app` | 业务全功能主体 + 更新客户端：负责中转 `UpdateChannel` 查包/断点下载/差量合成/验签、`--agent` 的 24 小时定时与 IPC/远程触发响应、`--wait-pid` 无互斥竞态重启、无服务模式按需提权切槽 `--apply-staged-update`、GUI 顶栏更新提示与设备列表远程触发；托盘退出时自动停止 `FlashDeskService`（通过 `IU` 启停权限免重复 UAC，更新重启时不误停）、下次启动 GUI 自动静默恢复已停止的服务 |
+| **`flashdesk-uninstall.exe`** | `crates/base-runtime` | Windows 卸载器：支持 `--silent [--purge-data] --dir <DIR>` 与交互确认弹窗；使用 `base_common` 安全 `*mut` FFI；提权后停止并删除 `FlashDeskService`、清理防火墙规则、结束运行中的核心进程、移除桌面/开始菜单快捷方式及 `Uninstall\FlashDesk` 注册表项，默认保留 `.flashdesk` 与 `ProgramData`，延迟 2 秒清理安装目录 |
+| **`flashdesk-core.exe`** (`flashdesk.exe`) | `crates/desk-app` | 业务全功能主体 + 更新客户端：负责中转 `UpdateChannel` 查包/断点下载/差量合成/验签、`--agent` 的 24 小时定时与 IPC/远程触发响应、`--wait-pid` 无互斥竞态重启、无服务模式按需提权切槽 `--apply-staged-update`、直连防火墙开关/改端口自动放行 `--open-firewall`、GUI 顶栏更新提示与设备列表远程触发；托盘退出时自动停止 `FlashDeskService`（通过 `IU` 启停权限免重复 UAC，更新重启时不误停）、下次启动 GUI 自动静默恢复已停止的服务 |
 | **`flashdesk-relay`** | `crates/relay-server` | 在原有隧道转发基础上新增 `updates.rs`：处理 `ConnectionPurpose::UpdateChannel`（`GetManifest`、`DownloadChunk`、`BeginPublish`、`UploadChunk`、`CommitPublish`）与 `PresenceClientMsg::RequestPeerUpdateCheck` 实时转发 |
-| **`flashdesk-release.exe`** | `crates/release-tool` | 发版 CLI：`pack`（生成压缩全量 + 对历史版本算差量 + 根私钥签名）、`publish`（打包并直推到一台或多台中转服）、`build-setup`（将四大二进制载荷压缩并追加到 `flashdesk-setup-stub.exe` 生成单文件 `FlashDesk-Setup.exe`） |
-| **`FlashDesk-Setup.exe`** | `crates/installer` | 纯 Rust `eframe (glow)` 图形化安装程序（支持 `--silent` 自动化部署）：内置多分辨率 PE 图标与窗口图标，从自身 PE 尾部 `FLDSKSTP` 载荷解包校验 SHA-256，创建目录结构、迁移旧便携版服务、注册 `FlashDeskService` 并授交互用户启停权、配置 `ipc\` 权限、创建带图标快捷方式（`SetIconLocation` + `SHChangeNotify`）与卸载注册表项 |
+| **`flashdesk-release.exe`** | `crates/release-tool` | 发版 CLI：`pack`（生成压缩全量 + 对历史版本算差量 + 根私钥签名）、`publish`（打包并直推到一台或多台中转服，支持 `flashdesk-release.local.json` 免 GUI 配置并自动拉取线上基线算增量）、`build-setup`（将四大二进制载荷压缩并追加到 `flashdesk-setup-stub.exe` 生成单文件 `FlashDesk-Setup.exe`） |
+| **`FlashDesk-Setup.exe`** | `crates/installer` | 纯 Rust `eframe (glow)` 图形化安装程序（支持 `--silent` 自动化部署）：内置多分辨率 PE 图标与窗口图标，使用 `base_common` 安全 `*mut` FFI，从自身 PE 尾部 `FLDSKSTP` 载荷解包校验 SHA-256，创建目录结构、迁移旧便携版服务、注册 `FlashDeskService` 并授交互用户启停权、配置 `ipc\` 与共享配置写权限、初始化 TCP 直连防火墙规则、创建带图标快捷方式（`SetIconLocation` + `SHChangeNotify`）与卸载注册表项 |
 
 ---
 
@@ -161,35 +161,38 @@ C:\ProgramData\FlashDesk\
 ```powershell
 $env:RUSTUP_HOME = "D:\Rust\rustup"; $env:CARGO_HOME = "D:\Rust\cargo"
 $env:PATH = "D:\Rust\cargo\bin;D:\Rust\mingw64\bin;$env:PATH"
-cargo test --workspace
+cargo test --workspace -- --test-threads=1
 cargo build --release --workspace
 cargo build --release -p relay-server --target x86_64-unknown-linux-musl
 ```
 
 ### 2. 生成新版本单文件安装包 `FlashDesk-Setup.exe`
+> 将 `<ver>` 替换为 [Cargo.toml](../Cargo.toml) 的 `workspace.package.version`（若本机无 `D:` 盘，将输出路径前缀替换为 `$env:CARGO_TARGET_DIR`）。
 ```powershell
+$Ver = "<ver>"
 D:\Rust\target-flashdesk\release\flashdesk-release.exe build-setup `
   --stub D:\Rust\target-flashdesk\release\flashdesk-setup-stub.exe `
   --svc D:\Rust\target-flashdesk\release\flashdesk-svc.exe `
   --launcher D:\Rust\target-flashdesk\release\flashdesk-launcher.exe `
   --uninstall D:\Rust\target-flashdesk\release\flashdesk-uninstall.exe `
   --core D:\Rust\target-flashdesk\release\flashdesk.exe `
-  --version 0.1.1 `
+  --version $Ver `
   --out target\release\FlashDesk-Setup.exe
 ```
 
 ### 3. 一键打差量补丁、根私钥签名并推送到云服务器
-当发布新版本（例如 `0.1.9`）时，在任意开发机上只需准备一份不入库的本地配置 `flashdesk-release.local.json`（复制仓库根目录的 `flashdesk-release.local.example.json` 填入本机 `root.key` 路径与中转节点地址 `host:port`）：
+当发布新版本（将 `<ver>` 替换为与 `Cargo.toml` 一致的目标版本号）时，在任意开发机上只需准备一份不入库的本地配置 `flashdesk-release.local.json`（复制仓库根目录的 [flashdesk-release.local.example.json](../flashdesk-release.local.example.json) 填入本机 `root.key` 路径与中转节点地址 `host:port`，**勿带 `http://` 前缀**）：
 ```powershell
 # 若本机未放过旧版 releases\history，publish 会先自动从云端中转服拉取当前线上最新版并验签解压作为差量基线；
 # 同时直接使用 root.key 在内存签发临时 10 分钟证书连中转服，不再强依赖桌面端 config.json。
+$Ver = "<ver>"
 D:\Rust\target-flashdesk\release\flashdesk-release.exe publish `
   --core D:\Rust\target-flashdesk\release\flashdesk.exe `
-  --version 0.1.9 `
+  --version $Ver `
   --notes "新增与修复说明" `
-  --out-dir .\releases\0.1.9
+  --out-dir ".\releases\$Ver"
 ```
 - 本地配置选择顺序：`--release-config` > `FLASHDESK_RELEASE_CONFIG` > 当前目录 `./flashdesk-release.local.json`。
 - 字段覆盖顺序：命令行参数（`--root-key` / `--relay` / `--history-dir` / `--min-base` / `--config`） > 环境变量（`FLASHDESK_ROOT_KEY` / `FLASHDESK_RELAYS`） > 本地配置（`flashdesk-release.local.json`） > 默认值（回退读取 `%USERPROFILE%\.flashdesk\config.json` 与 `root.key`）。
 - 如需跳过自动拉取线上基线，可传 `--no-fetch-baseline`；默认会自动对比并缓存线上最新版到 `history_dir`，再计算相对于最近 5 个历史版本的 `FLDP` 差量补丁、生成压缩全量包并用 `root.key` 签名后直推到中转服务器。
-- 若某些节点未运行在最新 `flashdesk-relay` 上，可先按 [deploy/README.md](../deploy/README.md) 升级一次 Linux 中转二进制 `deploy\flashdesk-relay-linux-x86_64`（需确保配置中带有 `--state-dir /var/lib/flashdesk`，[deploy/deploy-relay.sh](../deploy/deploy-relay.sh) 已默认开启）。
+- 若某些节点未运行在最新 `flashdesk-relay` 上，可先按 [deploy/README.md](../deploy/README.md) 升级本地交叉编译产出的 Linux 中转二进制 `deploy\flashdesk-relay-linux-x86_64`（已 gitignore，不入库；需确保配置带有 `--state-dir /var/lib/flashdesk`，[deploy/deploy-relay.sh](../deploy/deploy-relay.sh) 已默认开启）。
