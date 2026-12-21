@@ -159,4 +159,5 @@ flowchart LR
    $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "C:\Rust\rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\rust-lld.exe"
    $env:FLASHDESK_MINGW_DIR = "C:\Rust\mingw64"
    ```
+   > 注意：[crates/desk-app/build.rs](../crates/desk-app/build.rs) 第 13 行指定了 `{mingw}\lib\gcc\x86_64-w64-mingw32\16.2.0` 搜索路径，`FLASHDESK_MINGW_DIR` 需指向同版 WinLibs GCC `16.2.0`（若换用其他 GCC 版本需同步调整该行）。
 4. **多工作区共享 `target-dir` 提醒**：若本机存在多个 checkout/worktree 共用同一个 `CARGO_TARGET_DIR`，切换工作区后可能因源文件 mtime 较旧被 Cargo 跳过重编；遇到测试数量或行为异常时，先执行 `cargo clean -p desk-app -p base-common -p base-runtime -p protocol -p relay-server -p release-tool -p installer` 再测。

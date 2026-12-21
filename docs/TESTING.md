@@ -129,7 +129,7 @@ D:\Rust\mingw64\bin\objdump.exe -h .\FlashDesk-Setup.exe | Select-String "\.rsrc
 Pop-Location
 ```
 
-- GUI/基座程序（`flashdesk.exe`、`flashdesk-svc.exe`、`flashdesk-launcher.exe`、`flashdesk-uninstall.exe`、`FlashDesk-Setup.exe`）的 `Subsystem` 必须是 `00000002 (Windows GUI)`，且 `objdump -h` 均需包含非空 `.rsrc` 图标节。
+- GUI/基座程序（`flashdesk.exe`、`flashdesk-svc.exe`、`flashdesk-launcher.exe`、`flashdesk-uninstall.exe`、`flashdesk-setup-stub.exe`、`FlashDesk-Setup.exe`）的 `Subsystem` 必须是 `00000002 (Windows GUI)`，且 `objdump -h` 均需包含含图标的 `.rsrc` 节（约 56 KB；两个 CLI 程序 `flashdesk-release.exe` / `flashdesk-relay.exe` 为 `00000003 (Windows CUI)`，其小体积 `.rsrc` 仅含默认清单而非图标）。无 `D:` 盘机器将上方 `D:\Rust\mingw64\bin\objdump.exe` 替换为对应 `$env:FLASHDESK_MINGW_DIR\bin\objdump.exe`。
 - **所有二进制均不能出现** `libstdc++-6.dll`、`libwinpthread-1.dll`、`libgcc_s_seh-1.dll`。
 - `winmm.dll` 是系统库（1 ms 计时精度用），属于正常。
 
@@ -313,7 +313,7 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 1. **HUD 截图**：点击工具栏「详情」展开的全部统计行。
 2. **主控端日志**：`%USERPROFILE%\.flashdesk\flashdesk.log`（仅显式传 `--config <路径>` 时写在该配置文件同级）。
 3. **被控端日志**：
-   - 服务模式：`C:\ProgramData\FlashDesk\flashdesk-agent.log` 及 `<InstallDir>\logs\base-service.log`（提权操作报错另见 `C:\ProgramData\FlashDesk\flashdesk-elevated.log`）。
+   - 服务模式：`C:\ProgramData\FlashDesk\flashdesk-agent.log` 及 `<InstallDir>\logs\base-service.log`（提权操作报错另见 `C:\ProgramData\FlashDesk\flashdesk-elevated.log`，目录不可写时回退至 `%TEMP%\flashdesk-elevated.log`）。
    - GUI 被控：`%USERPROFILE%\.flashdesk\flashdesk.log`。
 4. **基准输出**：被控端机器第 4 步 `--link-bench` 完整输出。
 5. **锁屏连不上**：记录连接时间、锁屏时长与显示器是否熄灭，在 `flashdesk-agent.log` 按时间定位是否出现 `host session started`、`capture worker started on desktop 'Winlogon'`、`no DXGI frame … after 500ms`、`capture worker cannot attach to the input desktop` 或 `capture re-open failed`（注：`抓屏初始化失败` 显示在主控端提示条，不会写入 `flashdesk-agent.log`）。
@@ -328,7 +328,7 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 - GUI 从 v0.1.1 起单实例（`Local\FlashDeskGuiSingleInstance`），同机开不了两个 GUI。被控端用无界面模式：`flashdesk.exe --agent --config host.json`（心跳写到 `C:\ProgramData\FlashDesk\agent.status.json`）；主控端用普通 GUI：`--config viewer.json`。
 - 身份：`flashdesk-relay init-root` + `issue-bundle`（不用 `--relay`）；配置 JSON 为 `{bundle, selected_relay_id: null, allow_incoming, direct_listen_port, ...}`。
 - 连接：首页「局域网 / IP 直连」输入框（窗口在 0,0,1100,870 时约在客户区 340,607）。虚拟机装了中文拼音输入法，地址先放剪贴板，再 Ctrl+A / Ctrl+V / Enter，不要逐字输入。
-- 只从 `C:\Rust\target-flashdesk\release\flashdesk.exe`（或项目 `target\release\`）运行：虚拟机上只有这两个路径有 Windows 防火墙放行规则，换新路径监听 0.0.0.0 会弹防火墙对话框。
+- 只从 `C:\Rust\target-flashdesk\release\flashdesk.exe`（或项目 `target\release\`）运行：旧版虚拟机上只有这两个路径有 Windows 防火墙放行规则，换新路径监听 0.0.0.0 会弹防火墙对话框（注：v0.1.12 起已改按端口放行规则 `FlashDesk Direct TCP`，若环境尚未添加该规则仍适用此路径限制）。
 
 ### 7.2 截图与点击
 - glow 窗口用 `PrintWindow` 截出来是空白，改用 `Graphics.CopyFromScreen`。egui 没有 UIA 树，只能按屏幕坐标用 `SendInput` 点击，点完把光标移出窗口。
@@ -338,5 +338,5 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 
 ### 7.3 同机回环的坑
 - 主控端转发的每个点击、按键都会注回真实桌面。键盘端到端要在被控端直连端口前加一个延迟代理（Python asyncio，主控→被控延迟 0.7 秒）：在远程画面里点目标窗口的图像，在延迟内按完键，让被控端注入到已获焦的目标窗口而不是主控端。用目标窗口自己的按键日志核对，并用旧版本跑一次基线对比。
-- 远程虚拟显示器或文件窗口开着时输入转发会暂停；`mouse_event` 的滚轮只送达有焦点的窗口。
+- 远程虚拟显示器浮窗打开时，或文件窗口处于嵌入模式 / 前台获焦时输入转发会暂停（v0.1.9 起独立文件传输子窗打开但未获焦时不暂停主窗转发）；`mouse_event` 的滚轮只送达有焦点的窗口。
 - 结束测试实例按记下的 PID 结束，不要按进程名 `Stop-Process`（会误杀，自动模式也会拦）。
