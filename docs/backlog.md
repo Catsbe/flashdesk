@@ -16,5 +16,5 @@
 ## 二、中长期架构可扩展方向
 
 - [ ] **ABR 与分辨率自动联动**：当自适应码率持续低于 ~2 Mbps 时自动降到 1080p/720p，带宽恢复后再平滑升回。
-- [ ] **D3D11 GPU 零拷贝 `BGRA → NV12` 与硬编直通**：被控端用 `ID3D11VideoProcessor` / Compute Shader 将 D3D11 纹理直喂 MF 硬件编码器，主控端改 NV12 纹理 + 着色器转 RGB，进一步降低 2K/4K 下的 CPU 占用。
+- [ ] **D3D11 GPU 零拷贝 `BGRA → NV12` 与硬编直通**：被控端用 `ID3D11VideoProcessor` / Compute Shader 将 D3D11 纹理直喂 MF 硬件编码器，主控端改 NV12 纹理 + 着色器转 RGB，进一步降低 2K/4K 下的 CPU 占用。**主人 11-27 定**：5 Mbps 中转下延迟已接近 TCP + 中转的下限（真机 HUD：RTT 18 ms、画面 25 ms），为提速做代码层优化不值得；零拷贝、关垂直同步、UDP/FEC 在主人重提之前不再提议。零代码建议：码率上限 ≤ 4000 kbps、主控端装 HEVC Video Extensions、加中转带宽或走直连（见 `docs/PITFALLS.md`「坑 #12 & #16」）。
 - [ ] **音频转发通道**：`protocol::relay::ChannelKind::AudioReserved` 已在协议层与中转层预留，后续可接入 WASAPI Loopback + Opus 独立音频流。

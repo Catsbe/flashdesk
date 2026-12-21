@@ -317,3 +317,26 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
    - GUI 被控：`%USERPROFILE%\.flashdesk\flashdesk.log`。
 4. **基准输出**：被控端机器第 4 步 `--link-bench` 完整输出。
 5. **锁屏连不上**：记录连接时间、锁屏时长与显示器是否熄灭，在 `flashdesk-agent.log` 按时间定位是否出现 `host session started`、`capture worker started on desktop 'Winlogon'`、`no DXGI frame … after 500ms` 或 `抓屏初始化失败`。
+
+---
+
+## 7. AI 在虚拟机上单机自测 GUI（2026-11-27 实测，v0.1.1；版本变了以实测为准）
+
+> 用户的服务器不参与时，AI 在开发虚拟机（4 vCPU、无硬件编码、屏幕 1918×918，Claude 桌面版占右半屏）上同时起被控端和主控端做端到端。
+
+### 7.1 起被控端和主控端
+- GUI 从 v0.1.1 起单实例（`Local\FlashDeskGuiSingleInstance`），同机开不了两个 GUI。被控端用无界面模式：`flashdesk.exe --agent --config host.json`（心跳写到 `C:\ProgramData\FlashDesk\agent.status.json`）；主控端用普通 GUI：`--config viewer.json`。
+- 身份：`flashdesk-relay init-root` + `issue-bundle`（不用 `--relay`）；配置 JSON 为 `{bundle, selected_relay_id: null, allow_incoming, direct_listen_port, ...}`。
+- 连接：首页「局域网 / IP 直连」输入框（窗口在 0,0,1100,870 时约在客户区 340,607）。虚拟机装了中文拼音输入法，地址先放剪贴板，再 Ctrl+A / Ctrl+V / Enter，不要逐字输入。
+- 只从 `C:\Rust\target-flashdesk\release\flashdesk.exe`（或项目 `target\release\`）运行：虚拟机上只有这两个路径有 Windows 防火墙放行规则，换新路径监听 0.0.0.0 会弹防火墙对话框。
+
+### 7.2 截图与点击
+- glow 窗口用 `PrintWindow` 截出来是空白，改用 `Graphics.CopyFromScreen`。egui 没有 UIA 树，只能按屏幕坐标用 `SendInput` 点击，点完把光标移出窗口。
+- Claude 桌面版在右半屏，注入的输入可能落进它：测试目标窗口设 TopMost，先空跑一次确认落点。
+- 用 `-WindowStyle Hidden` 起的 WinForms 辅助窗会一直隐藏（第一次 `ShowWindow` 用的是 SW_HIDE），要 `ShowWindow(h, 5)`。PowerShell 调 `FindWindow` 传 `[NullString]::Value`，不要传 `$null`（会变成空字符串）。PowerShell 变量不分大小写：带 `$H` 参数的函数里别再起局部变量 `$h`。
+- 低分辨率检查：把客户区缩到 640×440（`MoveWindow` 会无视最小尺寸）。
+
+### 7.3 同机回环的坑
+- 主控端转发的每个点击、按键都会注回真实桌面。键盘端到端要在被控端直连端口前加一个延迟代理（Python asyncio，主控→被控延迟 0.7 秒）：在远程画面里点目标窗口的图像，在延迟内按完键，让被控端注入到已获焦的目标窗口而不是主控端。用目标窗口自己的按键日志核对，并用旧版本跑一次基线对比。
+- 远程虚拟显示器或文件窗口开着时输入转发会暂停；`mouse_event` 的滚轮只送达有焦点的窗口。
+- 结束测试实例按记下的 PID 结束，不要按进程名 `Stop-Process`（会误杀，自动模式也会拦）。
