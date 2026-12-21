@@ -12,8 +12,8 @@
 | **工具链与打包** | `#1` `#2` `#3` `#4` | 无提权装 MSVC 失败；中文路径炸 `dlltool`/`objdump`/`windres`；`openh264` 动态依赖 `libstdc++`；`deploy-relay.sh` 混入 CRLF |
 | **发版与 UB** | `#13` `#23` `#28` | 多端未同步/文件占用；`windows 0.58` `.as_ptr()` 触发 Release LLVM `readonly` UB（已全仓清零）；共享 `CARGO_TARGET_DIR` 跨工作区 mtime 假缓存 |
 | **安装与 OTA** | `#S1` `#S2` `#S3` | 卸载服务归属与自删转义；PE `.rsrc` 图标缺失与缓存刷新；OTA 切槽重启 `--agent` 但未重启已开托盘 GUI |
-| **GUI/输入/内存** | `#5` `#6` `#7` `#17` `#18` | 主线程 COM MTA 冲突 `RPC_E_CHANGED_MODE`；GUI 子系统黑框与输出捕获；Intel Vulkan `wgpu` 花屏撕裂；浅色主题与 egui 布局暗坑；小屏/高 DPI 溢出 |
-| **输入/剪贴板/窗** | `#21` `#S4` `#24` `#25` | `egui-winit` 吞 `Ctrl+C/V/X` 按下；锁键/7 个 Shift 符号/系统键缺失；每帧 `thread::scope` 致 NVIDIA GUI 进程 70KB/线程 OOM 闪退；工具栏拖动泄漏点击 & 子窗标题勿含 `"FlashDesk"` |
+| **GUI/渲染/布局** | `#5` `#6` `#7` `#17` `#18` | 主线程 COM MTA 冲突 `RPC_E_CHANGED_MODE`；GUI 子系统黑框与输出捕获；Intel Vulkan `wgpu` 花屏撕裂；浅色主题与 egui 布局暗坑；小屏/高 DPI 溢出 |
+| **输入/剪贴板/内存/窗** | `#21` `#S4` `#24` `#25` | `egui-winit` 吞 `Ctrl+C/V/X` 按下；锁键/7 个 Shift 符号/系统键缺失；每帧 `thread::scope` 致 NVIDIA GUI 进程 70KB/线程 OOM 闪退；工具栏拖动泄漏点击 & 子窗标题勿含 `"FlashDesk"` |
 | **抓屏与编解码** | `#8` `#9` `#10` `#22` `#S5` | 双显卡/HDR DXGI 报错三层降级；沙箱隔离桌面 `0x80070005/6` 边界；静止黑屏/坏 MFT/异步死等；同线程碰 D3D 后 `SetThreadDesktop` 永久 `ACCESS_LOST`；测试虚拟屏误伤同机向日葵 |
 | **服务与 UAC** | `#15` `#20` `#27` `#S6–#S9` | `SeTcbPrivilege`/`winlogon` 回退与 ToolHelp 判活；快速启动注销抢拉 `--agent` 拖慢关机；UAC 全链路切换防黑屏/粘键/`HDESK` 泄漏/假 UIPI 横幅；配置同步/固定目录/托盘免 UAC 停服/SYSTEM 用户目录 |
 | **网络/流控/运维** | `#11` `#12` `#14` `#16` `#19` `#26` `#28` `#S10` `#S11` | 半开死连接路由；`tokio::select!` 取消安全破坏 Noise 流；5M 小水管关键帧风暴与 2s 排队；宿主机 `nftables`/`firewalld` 拦截；下载失败宿主静默丢错卡死 `DownloadMeta`；OTA 切槽致 Windows 防火墙拦截 19444；时钟超前/debug 日志/IPv6；公开库敏感信息脱敏 |
@@ -53,9 +53,9 @@
 - **红线**：调用写调用方缓冲区的 Win32 API 前先查 `windows` crate 源码，凡用 `.as_ptr()` 的一律手写 `*mut` FFI，且 FFI 缓冲区测试必跑 `cargo test --release`。
 
 ### 坑 #S1–#S3：安装卸载归属、PE 图标缓存与 OTA 双端版本错配
-- **#S1（安装/卸载服务归属与延时自删）**：安装器与卸载器必须校验 `FlashDeskService` 镜像路径归属防误伤异路径服务，延时清理自删命令须严格转义含空格路径。
+- **#S1（安装/卸载服务归属与延时自删）**：卸载器必须校验 `FlashDeskService` 镜像路径归属防误伤异路径服务（安装器按目录精准结束进程，仅在勾选安装服务时接管全局服务），延时清理自删命令须严格转义含空格路径。
 - **#S2（PE `.rsrc` 图标与桌面刷新）**：5 个 Windows GUI/基座发布 EXE（`flashdesk.exe`、`flashdesk-svc.exe`、`flashdesk-launcher.exe`、`flashdesk-uninstall.exe`、`flashdesk-setup-stub.exe`/`FlashDesk-Setup.exe`）需通过对应 crate 的 `build.rs` 嵌入 `.rsrc` 图标（`flashdesk-release.exe` 与 `flashdesk-relay.exe` 为 CLI 程序，无 `build.rs`，只审计零 MinGW DLL）；创建 `.lnk` 后调 `SetIconLocation(..., 0)` + `SHChangeNotify(SHCNE_ASSOCCHANGED)` 刷新缓存。
-- **#S3（OTA 切槽不自动强杀已开托盘 GUI & 版本号对齐）**：系统服务 OTA 切槽只自动重启 `--agent`，常驻托盘的旧版 GUI 仍停留在旧版本槽，直到用户点「立即重启更新」或彻底退出重开；排查双端问题先核对主页右下角版本号。`build-setup --version` 与 `publish --version` 须手动与 [Cargo.toml](../Cargo.toml) 对齐。
+- **#S3（OTA 切槽不自动强杀已开托盘 GUI & 版本号对齐）**：系统服务 OTA 切槽只自动重启 `--agent`，常驻托盘的旧版 GUI 仍停留在旧版本槽，直到用户点「立即重启更新」或彻底退出重开；排查双端问题先核对主页「本机」卡片的「软件版本」（或设置页「核心版本」）。`build-setup --version` 与 `publish --version` 须手动与 [Cargo.toml](../Cargo.toml) 对齐。
 
 ---
 
@@ -73,7 +73,7 @@
 - **方案**：`desk-app` 与 `installer` 的 `eframe` 固定 `features = ["default_fonts", "glow"]`（OpenGL），**严禁切回 `wgpu`**。
 
 ### 坑 #17：浅色主题撞色、每帧查系统状态与 `egui 0.31` 布局暗坑
-- **方案**：[ui/theme.rs](../crates/desk-app/src/ui/theme.rs) 强制暗色主题（Light 同覆写）+ 微软雅黑常规/粗体；[ui/sysinfo.rs](../crates/desk-app/src/ui/sysinfo.rs) 后台线程每 2s 刷新系统/服务/防火墙/VDD/IP 快照，**UI 线程禁止同步调用 SCM/SetupAPI/网卡枚举**；文本框失焦或回车才落盘。
+- **方案**：[ui/theme.rs](../crates/desk-app/src/ui/theme.rs) 强制暗色主题（Light 同覆写）+ 微软雅黑常规/粗体；[ui/sysinfo.rs](../crates/desk-app/src/ui/sysinfo.rs) 后台线程每 2s 刷新系统/服务/VDD/IP 快照（防火墙状态节流为每 20s 复查并支持操作后即时唤醒），**UI 线程禁止同步调用 SCM/SetupAPI/网卡枚举**；文本框失焦或回车才落盘。
 - **`egui 0.31` 避坑**：`popup_below_widget` 需套 `ui.vertical`；自适应 `Area` 折行用 `Label::extend()`；`Grid` 用 `add_sized`；`right_to_left` 固定徽标与 `✕ ✓ ⬆` 符号（微软雅黑缺字）用 painter 绘制；顶层右对齐先套 `ui.horizontal`。
 
 ### 坑 #18：低分辨率（1366×768）与高 DPI 缩放下窗口伸出屏幕、列撑爆
@@ -136,21 +136,21 @@
 - **#S6（配置不同步致在线超时）**：仅当 `service_config_matches()` 与 `agent_healthy()` 同为真时 GUI 才让权；保存配置自动静默同步。
 - **#S7（固定配置路径与托盘单例）**：配置与 `root.key` 固定存 `%USERPROFILE%\.flashdesk\`，严禁空配置覆写 `ProgramData`；`Local\FlashDeskGuiSingleInstance` 单例互斥并兼容高完整性防护。
 - **#S8（托盘退出免 UAC 停服）**：通过 `SERVICE_INTERACTIVE_CONTROL_SDDL` 仅授交互用户（`IU`）启停权，区分「手动退出停服」与「OTA 重启不停服」。
-- **#S9（SYSTEM 下快捷目录与盘符卡顿）**：[transfer/mod.rs](../crates/desk-app/src/transfer/mod.rs) 遇 `WinLocalSystemSid` 通过 `WTSQueryUserToken` / `explorer.exe` 模拟令牌查交互用户桌面/文档/下载（屏蔽 `systemprofile`），枚举盘符启 `SEM_FAILCRITICALERRORS` 且跳过网络盘/光驱/软驱；`egui::Id` 加序号与名称盐防路径重定向冲突。
+- **#S9（SYSTEM 下快捷目录与盘符卡顿）**：[transfer/mod.rs](../crates/desk-app/src/transfer/mod.rs) 遇 `WinLocalSystemSid` 通过 `WTSQueryUserToken` / `explorer.exe` 模拟令牌查交互用户桌面/文档/下载（屏蔽 `systemprofile`），枚举盘符启 `SEM_FAILCRITICALERRORS`，并对网络盘/光驱/`A:`/`B:` 软驱跳过 `GetVolumeInformationW` 卷标查询；`egui::Id` 加序号与名称盐防路径重定向冲突。
 
 ---
 
 ## 五、网络中转、并发、流控、传输与运维防火墙
 
 ### 坑 #11：半开死连接路由与阻塞退出（只能连一次）
-- **方案**：中转端 [state.rs](../crates/relay-server/src/state.rs) 必须 `.rev().find(|e| e.accept_incoming)` 路由给最新连接，`PRESENCE_IDLE_TIMEOUT = 25s`；客户端 Noise 握手统一 `10s` 超时，退出用 `spawn_blocking` + `Notify` + `.abort().await`。
+- **方案**：中转端 [state.rs](../crates/relay-server/src/state.rs) 必须 `.rev().find(|e| e.accept_incoming)` 路由给最新连接，`PRESENCE_IDLE_TIMEOUT = 25s`；客户端 Noise 握手统一 `10s` 超时，退出用 `spawn_blocking` + `Notify` + `abort()` 并等待关键任务退出。
 
 ### 坑 #14：`tokio::select!` 中直接等待 `read_frame`/`NoiseReader::recv_msg` 破坏加密流
 - **根因**：`read_frame` 两次 `read_exact`、`NoiseReader::recv_msg` 递进 `recv_nonce`，**均非 cancel-safe**；在 `select!` 中被键鼠/心跳抢占 drop 后半帧字节丢失、nonce 永久错位。
-- **红线**：所有 `read_frame` / `recv_msg` 独占放入后台 reader task 经 `mpsc::channel` 转递，严禁直接塞进 `tokio::select!` 或 `tokio::time::timeout`。
+- **红线**：复用连接的循环中所有 `read_frame` / `recv_msg` 必须独占放入后台 reader task 经 `mpsc::channel` 转递，严禁直接塞进 `tokio::select!` 或 `tokio::time::timeout`（一次性握手或单次请求用 `timeout` 时，超时后须立即丢弃连接不得复用）。
 
 ### 坑 #12 & #16：国内 5M 小水管 2 秒延迟（关键帧风暴 + 深缓冲 + MFT 憋帧）
-- **方案**：编码前背压（`try_reserve` + `FlowController::can_send`，已编码帧永不丢）+ 视频连接反向 `FrameAck`（AIMD 100ms 排队预算 + ABR，新默认上限 `4000 kbps`，支持 1080p/720p 分辨率上限）+ 主控解码不丢帧且批量只转最新帧 + 变化后补 3 个冲刷帧 + `timing.rs` 自学习等待 + 两级流水线 + 中转交互通道 `32 KB` + `TCP_NOTSENT_LOWAT = 16 KB`（仅 File/Update 用 512 KB）。改动后必跑 `--link-bench`。
+- **方案**：抓屏前背压（`video_tx.capacity() == 0` + `FlowController::can_send`，编码阶段 `blocking_send` 保证已编码帧永不丢）+ 视频连接反向 `FrameAck`（AIMD 100ms 排队预算 + ABR，新默认上限 `4000 kbps`，支持 1080p/720p 分辨率上限）+ 主控解码不丢帧且批量只转最新帧 + 变化后补 3 个冲刷帧 + `timing.rs` 自学习等待 + 两级流水线 + 中转交互隧道 `32 KB` + `TCP_NOTSENT_LOWAT = 16 KB`（File 隧道拷贝缓冲与 `UpdateChannel` 下载分块上限为 512 KB）。改动后必跑 `--link-bench`。
 
 ### 坑 #26（v0.1.9，`41ea2ba`）：下载被独占锁定的文件时宿主静默丢错，客户端永久卡死在 `DownloadMeta`
 - **根因**：宿主打开/读取待下载文件失败时未向客户端回传错误帧，客户端无限阻塞等待 `DownloadMeta` 且取消按钮失效。

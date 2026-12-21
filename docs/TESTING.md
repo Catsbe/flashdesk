@@ -21,7 +21,7 @@
 | **编译输出** | `D:\Rust\target-flashdesk`，由 `.cargo\config.toml` 的 `target-dir` 指定，**不在项目目录里** | `$Out` |
 
 - 刚编译出来的程序在 `$Out\release\`：`flashdesk.exe`、`flashdesk-relay.exe`、`flashdesk-release.exe` 及基座/安装器 stub。Linux 中转端在 `$Out\x86_64-unknown-linux-musl\release\flashdesk-relay`。
-- 项目里的 `target\release\` 和 `deploy\` 只放**复制过去**的发布副本（已 gitignore，不入库）。
+- 项目里的 `target\release\` 和 `deploy\flashdesk-relay-linux-x86_64` 只放**复制过去**的发布副本（已 gitignore，不入库；`deploy\` 内的脚本与指南受 git 跟踪）。
 - `objdump` / `dlltool` / `windres` 不认中文路径：审计直接对 `$Out\release\`（或 `Push-Location` 后传相对路径）执行。
 - 机器没有 `D:` 盘时，工具链可装到纯 ASCII 目录（如 `C:\Rust`），用环境变量覆盖，**不要改 `.cargo\config.toml`**（完整覆盖命令见 [ARCHITECTURE.md](ARCHITECTURE.md) §四）。
 
@@ -59,10 +59,10 @@ cargo test -p desk-app --release -- --test-threads=1
 
 | 测试集 | 覆盖内容 |
 |---|---|
-| `desk-app` | `net::flow` 5M 链路仿真；颜色转换与标量一致性、常驻 rayon 线程池复用；缩放与分辨率上限；精确等待；基准标记块；文件传输（断点续传、文件夹递归扫描、锁定文件读错不挂起、旧版降级）；剪贴板（单常驻重试 worker、大小上限）；远控键盘快捷键转发与锁定键同步；可拖动工具栏与独立文件传输子窗焦点隔离；托盘与单实例；UAC 切换防黑屏/防粘键/句柄释放/配置全字段比对；`win32_raw` 真实值读回 |
+| `desk-app` | `net::flow` 5M 链路仿真；颜色转换与标量一致性、常驻 rayon 线程池复用；缩放与分辨率上限；精确等待；基准标记块；文件传输（断点续传、文件夹递归扫描、锁定文件读错不挂起、旧版降级）；剪贴板（单常驻重试 worker、大小上限）；远控键盘快捷键转发与锁定键同步；可拖动工具栏与独立文件传输子窗焦点隔离；托盘与单实例；UAC 切换防黑屏/防粘键/句柄释放/服务关键配置比对；`win32_raw` 真实值读回 |
 | `protocol` | `relay` / `InputEvent` / `ControlMsg` / `FileMsg` 4 组枚举索引稳定性守护；`FLDP` 二进制差量与压缩往返；更新清单 Ed25519 验签与 semver |
-| `base-common` | 安装布局探测；原子 JSON 写；`SwitchRequest` 与 15s 看门狗转正/回滚拉黑；旧版本槽清理；服务/共享配置 ACL；Windows 防火墙规则参数与解析；安全 `*mut` Win32 FFI；图标 RGBA 绘制 |
-| `base-runtime` | 基座服务与卸载辅助逻辑 |
+| `base-common` | 安装布局探测；原子 JSON 写；`SwitchRequest` 与 15s 看门狗转正/回滚拉黑；旧版本槽清理；会话/电源生命周期决策；服务/共享配置 ACL；Windows 防火墙规则参数与解析；安全 `*mut` Win32 FFI；图标 RGBA 绘制 |
+| `base-runtime` | 卸载辅助逻辑（跨用户 UAC 清理配置路径校验） |
 | `relay-server` (`relay_e2e`) | 中转端端到端（含多轮断线重连并发、最新连接优先路由、`UpdateChannel` 根签发布/分块下载与 `CheckUpdateNow` 远程触发） |
 | `release-tool` | `pack` 差量生成/清单签名、`build-setup` 载荷提取校验、独立本地配置与跨节点自动拉取线上基线算增量 |
 
@@ -79,7 +79,7 @@ cargo test -p desk-app --release desktop_switch_host_session -- --ignored --noca
 
 > 测试进程如果被强杀，屏幕可能停在洋红色的测试桌面上：按 `Ctrl+Alt+Del` 再点「取消」即可回到原桌面。
 
-`FLASHDESK_DISPLAY_OFF_E2E=1` + `display_off` 过滤会关显示器约 5 秒后再连接（结束时注入一次鼠标移动唤醒）；仅在真机有意义。两个开关同时打开时务必加 `--test-threads=1`。
+`FLASHDESK_DISPLAY_OFF_E2E=1` + `display_off` 过滤会关显示器 3 秒后再连接（结束时注入一次鼠标移动唤醒）；仅在真机有意义。两个开关同时打开时务必加 `--test-threads=1`。
 
 ---
 
@@ -274,7 +274,7 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 
 ### 5.2 设置建议
 
-- **码率上限**：建议在「设置 → 画面与传输」或远控工具栏「画质」里把「码率上限」调到 **4000** 左右（有 ABR 兜底不会造成排队）。
+- **码率上限**：建议在「设置 → 画面与传输」或远控工具栏「画质」里把「码率上限」调到 **4.0 Mbps** 左右（对应配置值 4000 kbps，有 ABR 兜底不会造成排队）。
 - **分辨率上限**：2K/4K 屏走 5M 中转时，可在工具栏「画质」或设置里选 **1080p**。
 
 ### 5.3 看 HUD
@@ -311,12 +311,12 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 ## 6. 出问题时请收集
 
 1. **HUD 截图**：点击工具栏「详情」展开的全部统计行。
-2. **主控端日志**：`%USERPROFILE%\.flashdesk\flashdesk.log`（或便携目录同级 `flashdesk.log`）。
+2. **主控端日志**：`%USERPROFILE%\.flashdesk\flashdesk.log`（仅显式传 `--config <路径>` 时写在该配置文件同级）。
 3. **被控端日志**：
    - 服务模式：`C:\ProgramData\FlashDesk\flashdesk-agent.log` 及 `<InstallDir>\logs\base-service.log`（提权操作报错另见 `C:\ProgramData\FlashDesk\flashdesk-elevated.log`）。
    - GUI 被控：`%USERPROFILE%\.flashdesk\flashdesk.log`。
 4. **基准输出**：被控端机器第 4 步 `--link-bench` 完整输出。
-5. **锁屏连不上**：记录连接时间、锁屏时长与显示器是否熄灭，在 `flashdesk-agent.log` 按时间定位是否出现 `host session started`、`capture worker started on desktop 'Winlogon'`、`no DXGI frame … after 500ms` 或 `抓屏初始化失败`。
+5. **锁屏连不上**：记录连接时间、锁屏时长与显示器是否熄灭，在 `flashdesk-agent.log` 按时间定位是否出现 `host session started`、`capture worker started on desktop 'Winlogon'`、`no DXGI frame … after 500ms`、`capture worker cannot attach to the input desktop` 或 `capture re-open failed`（注：`抓屏初始化失败` 显示在主控端提示条，不会写入 `flashdesk-agent.log`）。
 
 ---
 

@@ -29,9 +29,9 @@ flashdesk-release.local.example.json 跨机免 GUI 配置发版配置模板
 crates/protocol                      共享线协议、Ed25519 身份、Noise 加密流、FLDP 差量补丁与更新清单验签
 crates/relay-server                  自建纯 TCP 中转（flashdesk-relay）：验签、Presence 路由、隧道配对、UpdateChannel 分发
 crates/base-common                   轻量基座契约：state.json、看门狗状态机、ACL 与防火墙规则、安全 Win32 FFI、图标 RGBA
-crates/base-runtime                  稳定基座程序集（FlashDesk.exe 启动器、flashdesk-svc.exe、flashdesk-uninstall.exe）
+crates/base-runtime                  稳定基座程序集（flashdesk-launcher.exe → FlashDesk.exe、flashdesk-svc.exe、flashdesk-uninstall.exe）
 crates/desk-app                      Windows 桌面端 + 被控核心（flashdesk.exe / flashdesk-core.exe）
-crates/installer                     纯 Rust 图形化自解压安装程序（FlashDesk-Setup.exe）
+crates/installer                     纯 Rust 图形化自解压安装程序（flashdesk-setup-stub.exe → FlashDesk-Setup.exe）
 crates/release-tool                  发版工具 CLI（flashdesk-release.exe：pack / publish / build-setup，支持自动拉线上基线）
 deploy/                              Ubuntu 一键部署脚本（含 ufw + nftables/firewalld 拦截检测）与运维指南
 docs/                                架构、自动更新与安装器、测试指南、踩坑排错库与待办清单
@@ -58,7 +58,7 @@ cargo build --release -p relay-server --target x86_64-unknown-linux-musl
 - 主电脑填入中转地址并点击「**初始化主电脑（生成根密钥）**」，密钥固定保存到 `~/.flashdesk/root.key` 与 `config.json`；
 - 在「**设置 → 身份与设备绑定**」点击「**复制一键部署命令**」在服务器安装中转，再生成绑定短码/二维码或 `.fdesk` 文件；
 - 其它电脑直接把 `.fdesk` 拖入窗口（或粘贴 `fdesk://v2/...` 短码）即可绑定；
-- 后续版本升级可在任意开发机配置 `flashdesk-release.local.json`（不入库）后运行 `flashdesk-release.exe publish`，自动拉取线上基线算差量、根签名并直推中转节点（详见 [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) §七）。
+- 后续版本升级可在任意开发机配置 `flashdesk-release.local.json`（不入库）后运行 `flashdesk-release.exe publish --core <flashdesk.exe> --version <版本号>`，自动拉取线上基线算差量、根签名并直推中转节点（详见 [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) §七）。
 
 ### 3. 部署中转服务器
 
@@ -69,7 +69,7 @@ cargo build --release -p relay-server --target x86_64-unknown-linux-musl
 
 - 仓库**不包含任何密钥与个人配置**：`*.fdesk`、`config.json`、`flashdesk.config.json`、`relay.toml`、`*.local.json`、`*.key`、`*.log`、`/releases/`、`/target` 与本地交叉编译二进制均已 gitignore；设备私钥仅存在于本机配置与 ProgramData 共享配置中。
 - 中转服务器零信任：仅持根公钥与吊销列表，无法解密控制 / 画面 / 文件流量；更新清单强校验 Ed25519 签名与发布时间戳。
-- 丢失设备可在主电脑「设置 → 身份与设备绑定」中一键远程吊销并从列表删除，同时底层保留黑名单持续拦截旧凭证。
+- 丢失设备可在主电脑「设置 → 已签发设备与远程吊销」中一键远程吊销并从列表删除，同时底层保留黑名单持续拦截旧凭证。
 
 ## 文档
 

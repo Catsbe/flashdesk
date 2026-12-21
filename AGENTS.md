@@ -1,6 +1,6 @@
 # AGENTS.md — FlashDesk 开发接手薄入口
 
-> **上次文档体检**：2026-12-10（基线 `d220e42`）
+> **上次文档体检**：2026-12-21（基线 `c131fea`）
 
 自建不限速 60fps Windows 远程桌面（Rust workspace：`protocol` + `relay-server` + `base-common` + `base-runtime` + `desk-app` + `release-tool` + `installer`，当前版本号见 [Cargo.toml](Cargo.toml)）。
 
@@ -39,10 +39,10 @@
 2. **禁止切回 `eframe` 的 `wgpu` Vulkan 后端**：必须保留 `desk-app` 与 `installer` 的 `features = ["default_fonts", "glow"]`，防止双显卡 / Intel 核显撕裂闪烁。
 3. **保持单文件零外部 MinGW DLL 与 `.rsrc` 图标**：保留 `.cargo/config.toml` `CXXSTDLIB = ""`、`build.rs` 静态组链接及纯 ASCII `OUT_DIR` 调 `windres`；改依赖或打包后必用 `objdump -p/-h` 审计所有发布 EXE。
 4. **保留三层抓屏降级与异步 MFT 超时保护**：`DuplicateOutput1 → DuplicateOutput → GdiSingleCapturer`；异步 MFT 只走带超时 `poll_event_until`，禁无超时 `GetEvent`；沙箱 `0x80070005/6` 属于正常安全边界，`--self-test` 自动退回 1080p 合成帧，严禁绕出沙箱。
-5. **中转端路由与缓冲不可倒退**：[relay-server/src/state.rs](crates/relay-server/src/state.rs) 必须 `.rev().find(|e| e.accept_incoming)` 优先投最新连接；交互通道（Control/Video）保持 32 KB + Linux `TCP_NOTSENT_LOWAT` 16 KB，仅 File/Update 用 512 KB；改中转端需重编 Linux 静态产物并提醒升级服务器。
+5. **中转端路由与缓冲不可倒退**：[relay-server/src/state.rs](crates/relay-server/src/state.rs) 必须 `.rev().find(|e| e.accept_incoming)` 优先投最新连接；交互隧道（Control/Video）保持 32 KB + Linux `TCP_NOTSENT_LOWAT` 16 KB，隧道转发仅 File 用 512 KB（`UpdateChannel` 由 `updates.rs` 以 512 KB 下载分块上限直接分发）；改中转端需重编 Linux 静态产物并提醒升级服务器。
 6. **`deploy/deploy-relay.sh` 严格保持 LF（0 个 `\r`）**，改后用 `bash -n` 校验；绝不自动修改生产宿主机 `nftables`（检测到拦截仅输出手动登记指引并返回非零）。
-7. **严禁把 `read_frame` / `NoiseReader::recv_msg` 直接放进 `tokio::select!` 或 `tokio::time::timeout`**：均非 cancel-safe，取消会丢半帧并破坏 Noise nonce；必须由独占后台 reader task（如 `SafeFileReader`）经 `mpsc::channel` 转递，超时后必须丢弃旧隧道重连。
-8. **视频背压只能在抓屏/编码前发生**：先 `video_tx.try_reserve()` + `FlowController::can_send()` 再抓屏编码，已编码帧永不丢；主控解码队列不丢帧（积压时批量解码只转最新帧）；关键帧请求两端限频 ≥ 1s。
+7. **严禁在复用连接的循环中把 `read_frame` / `NoiseReader::recv_msg` 直接放进 `tokio::select!` 或 `tokio::time::timeout`**：均非 cancel-safe，取消会丢半帧并破坏 Noise nonce；长连接须由独占后台 reader task（如 `SafeFileReader`）经 `mpsc::channel` 转递，一次性握手或单次请求若用 `timeout`，超时后必须立即丢弃连接重连、不得复用。
+8. **视频背压只能在抓屏/编码前发生**：抓屏前先检查 `video_tx.capacity() == 0` + `FlowController::can_send()`，编码阶段以 `video_tx.blocking_send()` 保证已编码帧永不丢；主控解码队列不丢帧（积压时批量解码只转最新帧）；关键帧请求两端限频 ≥ 1s。
 9. **帧确认走视频反向 & 协议枚举只允许尾部追加**：`FrameAck` 必须走视频连接反向；`bincode` 协议枚举（`ControlMsg` / `InputEvent` / `FileMsg` / `relay` 枚举）**只能尾部追加**，受 4 个 `*_variant_indices_are_stable` 单测守护。
 10. **保持轻量基座隔离与零默认 VDD**：`base-common` / `base-runtime` 严禁引入 `tokio`、`snow`、`ed25519-dalek`、`eframe`、`openh264` 或 `protocol`；若改动 `base-common` / `base-runtime` / `installer`，需同步重打 `FlashDesk-Setup.exe`；安装器绝不默认装 VDD。
 11. **严禁在已创建 D3D/DXGI 对象的线程上 `SetThreadDesktop`**：agent 模式抓屏跟随 `Default ↔ Winlogon` 只能靠 [capture/mod.rs](crates/desk-app/src/capture/mod.rs) `DesktopBoundCapturer` 换新线程；`SetThreadDesktop(h)` 后切勿立刻 `CloseDesktop(h)`（必报 `ERROR_BUSY` 泄漏句柄，须切走后再关旧句柄）。改抓屏/桌面切换后须在普通交互桌面跑 `desktop_switch_e2e`。

@@ -28,9 +28,9 @@ sudo bash deploy-relay.sh --port 9442 --root-pubkey "粘贴你复制的根公钥
 
 部署脚本会自动完成：
 1. 安装静态二进制至 `/opt/flashdesk/flashdesk-relay`
-2. 创建配置文件 `/etc/flashdesk/relay.toml`（默认带 `--state-dir /var/lib/flashdesk`）
+2. 创建配置文件 `/etc/flashdesk/relay.toml`
 3. 开启内核 **BBR** + 32MB TCP 缓冲（显著提升海外高延迟链路的大文件吞吐）
-4. 注册 `systemd` 后台服务（开机自启、崩溃自动拉起）并验证运行状态
+4. 注册 `systemd` 后台服务（默认带 `--state-dir /var/lib/flashdesk`，开机自启、崩溃自动拉起）并验证运行状态
 5. 防火墙处理与拦截检测：
    - 若启用了 `ufw`，自动执行 `ufw allow <端口>/tcp`（若同时检测到手写 `table inet` nftables 规则会额外打印核对提醒）；
    - 若未启用 `ufw`，脚本会以 `nft list ruleset` 为准扫描 `input` hook 链：
@@ -52,7 +52,7 @@ sudo systemctl status flashdesk-relay
 # 查看实时日志（排查握手/接单超时需通过 systemd drop-in 临时设 RUST_LOG=debug）
 sudo journalctl -u flashdesk-relay -f
 
-# 吊销某台丢失设备的权限：在主电脑客户端「设置 → 身份与设备绑定」直接点「吊销」即可实时生效
+# 吊销某台丢失设备的权限：在主电脑客户端「设置 → 已签发设备与远程吊销」直接点「吊销」即可实时生效
 # （持久化在 /var/lib/flashdesk/revoked.json）；如需手工配置也可编辑 relay.toml 后重启
 sudo nano /etc/flashdesk/relay.toml
 sudo systemctl restart flashdesk-relay
@@ -66,7 +66,7 @@ sudo bash deploy-relay.sh --uninstall
 ## 四、升级中转二进制
 
 当前中转端支持：
-1. **控屏/视频通道低延迟**：32 KB 转发缓冲 + `TCP_NOTSENT_LOWAT`（文件与更新通道仍为 512 KB），配合客户端帧确认流控将 5M 小水管画面延迟压在 ~100 ms 量级。
+1. **控屏/视频通道低延迟**：32 KB 转发缓冲 + `TCP_NOTSENT_LOWAT`（File 隧道转发缓冲与 `UpdateChannel` 下载分块上限为 512 KB），配合客户端帧确认流控将 5M 小水管画面延迟压在 ~100 ms 量级。
 2. **`UpdateChannel` 差量补丁分发与远程检查更新转发**（需保持 `--state-dir /var/lib/flashdesk`，[deploy-relay.sh](deploy-relay.sh) 已默认开启，更新包存放于 `/var/lib/flashdesk/updates/`，详见 [../docs/AUTO_UPDATE_AND_INSTALLER.md](../docs/AUTO_UPDATE_AND_INSTALLER.md)）。
 
 只需替换二进制，配置与部署脚本不变：

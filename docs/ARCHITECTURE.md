@@ -47,11 +47,11 @@ flashdesk/
 │   └── archive/                        # 冷归档历史快照（不常驻、不维护）
 └── crates/
     ├── base-common/                    # 基座与核心共享契约（零网络/UI 依赖）：state.json、看门狗/切槽状态机、
-    │                                   #   服务交互启停 ACL、共享配置/公共上传目录 ACL、Windows 防火墙规则管理、
+    │                                   #   服务交互启停 ACL、共享配置/公共桌面上传文件 ACL、Windows 防火墙规则管理、
     │                                   #   安全 *mut Win32 FFI（QueryServiceStatusEx/SHGetFolderPathW）、图标 RGBA
     ├── base-runtime/                   # 稳定基座程序集（build.rs 嵌图标）：
-    │                                   #   flashdesk-svc.exe、FlashDesk.exe 启动器、flashdesk-uninstall.exe
-    ├── installer/                      # 图形化自解压安装器（eframe glow 后端，内嵌 FLDSKSTP 载荷与防火墙初始化）
+    │                                   #   flashdesk-svc.exe（含 OTA 切槽防火墙同步）、flashdesk-launcher.exe → FlashDesk.exe、flashdesk-uninstall.exe
+    ├── installer/                      # 图形化自解压安装器（flashdesk-setup-stub.exe → FlashDesk-Setup.exe，eframe glow 后端，内嵌 FLDSKSTP 载荷与防火墙初始化）
     ├── release-tool/                   # 发版 CLI（pack / publish / build-setup，支持独立本地配置与自动拉取线上基线算差量）
     ├── protocol/src/                   # 共享线协议与密码学（bincode 枚举严格尾部追加，4 个索引守护单测）
     │   ├── lib.rs                      # 公共导出与 ProtocolError
@@ -67,21 +67,21 @@ flashdesk/
     │   ├── src/main.rs                 # CLI: serve (--state-dir) / init-root / issue-bundle
     │   ├── src/config.rs               # relay.toml 解析
     │   ├── src/state.rs                # PeerEntry 路由（.rev() 优先最新连接）、PendingTunnel 配对、吊销持久化
-    │   ├── src/server.rs               # 认证、25s Presence 超时、Control/Video 32KB+LOWAT、File/Update 512KB
-    │   ├── src/updates.rs              # 根签更新清单校验落盘与断点分块分发（/var/lib/flashdesk/updates/）
+    │   ├── src/server.rs               # 认证、25s Presence 超时、Control/Video 32KB+LOWAT、File 隧道 512KB
+    │   ├── src/updates.rs              # 根签更新清单校验落盘与按偏移分块分发（512KB 下载分块上限，/var/lib/flashdesk/updates/）
     │   └── tests/relay_e2e.rs          # 中转端端到端集成测试
     └── desk-app/                       # Windows 桌面端 + 被控核心（flashdesk.exe / flashdesk-core.exe）
         ├── build.rs                    # GNU 静态组链接（零 MinGW DLL）+ 纯 ASCII OUT_DIR 调 windres 嵌图标
         └── src/
             ├── main.rs                 # CLI 路由（含 --open-firewall / --apply-staged-update / --self-test / --link-bench）、
-            │                           #   GUI 单例、无 stderr 重定向落盘、--agent 关机监听窗
-            ├── config.rs               # AppConfig（~/.flashdesk/）、root.key 分离、service_config_matches 全字段校验
-            ├── timing.rs               # timeBeginPeriod(1) + 自学习节拍等待
+            │                           #   GUI 单例、timeBeginPeriod(1)、Per-Monitor DPI v2、无 stderr 重定向落盘、--agent 关机监听窗
+            ├── config.rs               # AppConfig（~/.flashdesk/）、root.key 分离、service_config_matches 服务关键字段一致性校验
+            ├── timing.rs               # 自学习节拍等待（sleep_until）
             ├── win32_raw.rs            # 绕开 windows 0.58 只读指针 UB 的原生 *mut FFI 声明
-            ├── update/mod.rs           # 中转 UpdateChannel 查更/差量合成/全量回退、24h 定时与 IPC/远程触发、切槽防火墙同步
+            ├── update/mod.rs           # 中转 UpdateChannel 查更/差量合成/全量回退、24h 定时与 IPC/远程触发、IPC 防火墙刷新触发与处理
             ├── capture/
             │   ├── mod.rs              # FrameSource + DesktopBoundCapturer（agent 随输入桌面换新线程，防 DXGI ACCESS_LOST）
-            │   ├── monitors.rs         # DXGI 适配器/输出枚举 + Per-Monitor DPI v2
+            │   ├── monitors.rs         # DXGI 适配器/输出枚举 + 各屏有效 DPI 查询（GetDpiForMonitor）
             │   └── dxgi.rs             # 三层单屏抓屏（DuplicateOutput1 → DuplicateOutput → GDI）、首帧垫底与全景合成、UAC 防黑屏
             ├── codec/
             │   ├── mod.rs              # 独立线程 probe_capabilities（防 COM 冲突）、常驻 rayon 池 convert_pool() 像素转换
@@ -89,7 +89,7 @@ flashdesk/
             │   ├── mf_encoder.rs       # Media Foundation 硬件 HEVC / H.264 低延迟 CBR 编码器
             │   ├── mf_decoder.rs       # Media Foundation HEVC / H.264 解码器
             │   └── openh264_codec.rs   # 静态编译 OpenH264 软编解码回退
-            ├── input/win_input.rs      # 虚拟桌面归一化坐标、SendInput、WH_GETMESSAGE 特殊键、切桌面锁键重同步与防粘键
+            ├── input/win_input.rs      # 虚拟桌面归一化坐标、SendInput、切桌面锁键重同步与防粘键
             ├── clipboard/mod.rs        # 防回环双向剪贴板（文字/图 ≤ 8 MiB）、单常驻重试 worker（60s UAC 窗口，防并发覆盖）
             ├── transfer/
             │   ├── mod.rs              # 256 KiB 分块断点续传、SHA-256、递归目录树扫描（深 ≤ 64、跳 Junction）、SYSTEM 用户目录模拟
@@ -118,7 +118,7 @@ flashdesk/
                 ├── app.rs              # 顶栏导航、.fdesk 拖拽导入、配置保存自动同步服务与防火墙、热切节点
                 ├── home.rs             # 引导初始化、身份/服务/防火墙状态展示、在线设备与 IP 直连
                 ├── settings.rs         # root.key、二维码 & fdesk://v2/ 签发、已签发台账与吊销、节点/防火墙/VDD/画质设置
-                └── remote_view.rs      # 远控画面、可自由拖动悬浮工具栏（含「画质/工具/文件传输/详情」HUD）、
+                └── remote_view.rs      # 远控画面、WH_GETMESSAGE 特殊系统键捕获、可自由拖动悬浮工具栏（含「画质/工具/文件传输/详情」HUD）、
                                         #   独立非置顶原生文件传输子窗（递归双栏互拖/多选/建目录）、虚拟屏浮窗
 ```
 
