@@ -18,8 +18,8 @@ use windows::Win32::System::Services::{
     SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ALL_ACCESS,
     SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
     SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
-    SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -279,17 +279,42 @@ pub fn install_and_start_service(source_cfg: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_service_stopped(svc: SC_HANDLE, max_wait: std::time::Duration) -> bool {
+/// Waits until the service has really stopped. Running out of time is an error, so a service that
+/// is still up can not be reported as stopped.
+fn wait_for_service_stopped(svc: SC_HANDLE, max_wait: std::time::Duration) -> Result<()> {
+    wait_until_stopped(
+        || crate::win32_raw::query_service_status(svc).map(|s| s.dwCurrentState),
+        max_wait,
+    )
+}
+
+fn wait_until_stopped(
+    mut query: impl FnMut() -> Option<SERVICE_STATUS_CURRENT_STATE>,
+    max_wait: std::time::Duration,
+) -> Result<()> {
     let deadline = std::time::Instant::now() + max_wait;
     loop {
-        let state = crate::win32_raw::query_service_status(svc).map(|s| s.dwCurrentState);
+        let state = query();
         if state == Some(SERVICE_STOPPED) {
-            return true;
+            return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return false;
+            let now = match state {
+                Some(SERVICE_STOP_PENDING) => "仍在停止中".to_string(),
+                Some(SERVICE_RUNNING) => "仍在运行".to_string(),
+                Some(s) => format!("状态码 {}", s.0),
+                None => "状态读取失败".to_string(),
+            };
+            anyhow::bail!("{SERVICE_NAME} 在 {} 秒内没有停止（{now}）", max_wait.as_secs_f32());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn direct_stop_outcome(waited: Result<()>) -> DirectServiceControl {
+    match waited {
+        Ok(()) => DirectServiceControl::Ok,
+        Err(e) => DirectServiceControl::Failed(format!("{e:#}")),
     }
 }
 
@@ -334,19 +359,22 @@ pub fn try_stop_service_direct() -> DirectServiceControl {
         let mut status = SERVICE_STATUS::default();
         match ControlService(svc, SERVICE_CONTROL_STOP, &mut status) {
             Ok(()) => {
-                let _ = wait_for_service_stopped(svc, std::time::Duration::from_secs(5));
-                let _ = std::fs::remove_file(base_common::AGENT_STATUS_PATH);
-                DirectServiceControl::Ok
+                let waited = wait_for_service_stopped(svc, std::time::Duration::from_secs(5));
+                if waited.is_ok() {
+                    let _ = std::fs::remove_file(base_common::AGENT_STATUS_PATH);
+                }
+                direct_stop_outcome(waited)
             }
             Err(e) if e.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
                 let _ = std::fs::remove_file(base_common::AGENT_STATUS_PATH);
                 DirectServiceControl::AlreadyInState
             }
             Err(e) if e.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => {
-                if wait_for_service_stopped(svc, std::time::Duration::from_secs(5)) {
+                let waited = wait_for_service_stopped(svc, std::time::Duration::from_secs(5));
+                if waited.is_ok() {
                     let _ = std::fs::remove_file(base_common::AGENT_STATUS_PATH);
                 }
-                DirectServiceControl::Ok
+                direct_stop_outcome(waited)
             }
             Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
                 DirectServiceControl::AccessDenied
@@ -421,7 +449,7 @@ pub fn stop_service_elevated() -> Result<()> {
                 return Err(e).context("停止 FlashDeskService 失败");
             }
         }
-        let _ = wait_for_service_stopped(svc, std::time::Duration::from_secs(10));
+        wait_for_service_stopped(svc, std::time::Duration::from_secs(10))?;
     }
     let _ = std::fs::remove_file(base_common::AGENT_STATUS_PATH);
     Ok(())
@@ -487,7 +515,8 @@ pub fn restart_service() -> Result<()> {
 
         let mut status = SERVICE_STATUS::default();
         let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
-        let _ = wait_for_service_stopped(svc, std::time::Duration::from_secs(10));
+        wait_for_service_stopped(svc, std::time::Duration::from_secs(10))
+            .context("重启前停止服务失败")?;
         if let Err(e) = base_common::grant_interactive_user_service_control(SERVICE_NAME) {
             tracing::warn!("failed to grant interactive user service control: {e:#}");
         }
@@ -508,7 +537,10 @@ pub fn stop_and_uninstall_service() -> Result<()> {
 
         let mut status = SERVICE_STATUS::default();
         let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
-        let _ = wait_for_service_stopped(svc, std::time::Duration::from_secs(5));
+        // Deleting a service that never stops only marks it for deletion, and re-installing then
+        // fails until the next reboot. Fail here instead: nothing is changed and a retry works.
+        wait_for_service_stopped(svc, std::time::Duration::from_secs(10))
+            .context("卸载前停止服务失败")?;
 
         DeleteService(svc).context("DeleteService 失败")?;
     }
@@ -570,6 +602,48 @@ pub fn launch_elevated_service_cmd(args: &str) -> Result<()> {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::WAIT_TIMEOUT;
+
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(250);
+
+    #[test]
+    fn stop_wait_accepts_only_a_stopped_service() {
+        // Slow but successful stop.
+        let mut left = 2;
+        let slow = wait_until_stopped(
+            || {
+                left -= 1;
+                Some(if left < 0 { SERVICE_STOPPED } else { SERVICE_STOP_PENDING })
+            },
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(direct_stop_outcome(slow), DirectServiceControl::Ok);
+
+        // Still up, still stopping or unreadable when time runs out: never a success.
+        for (state, hint) in [
+            (Some(SERVICE_RUNNING), "仍在运行"),
+            (Some(SERVICE_STOP_PENDING), "仍在停止中"),
+            (None, "状态读取失败"),
+        ] {
+            match direct_stop_outcome(wait_until_stopped(|| state, SHORT)) {
+                DirectServiceControl::Failed(msg) => assert!(msg.contains(hint), "{msg}"),
+                other => panic!("{state:?} reported as {other:?}"),
+            }
+        }
+    }
+
+    /// Same wait against the real service manager. `RpcSs` runs on every Windows machine and is
+    /// opened with query rights only, so nothing is stopped.
+    #[test]
+    fn stop_wait_times_out_on_a_real_running_service() {
+        unsafe {
+            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).unwrap();
+            let _scm_guard = ScHandleGuard(scm);
+            let svc = OpenServiceW(scm, w!("RpcSs"), SERVICE_QUERY_STATUS).unwrap();
+            let _svc_guard = ScHandleGuard(svc);
+            let err = wait_for_service_stopped(svc, SHORT).unwrap_err().to_string();
+            assert!(err.contains("仍在运行"), "{err}");
+        }
+    }
 
     #[test]
     fn elevated_exit_code_interpretation_distinguishes_success_failure_and_timeout() {

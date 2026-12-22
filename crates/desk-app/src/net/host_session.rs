@@ -759,6 +759,21 @@ struct PipelineShared {
     encode_time: Mutex<(Duration, u32)>,
 }
 
+/// Ends the session because capture or encoding could not start. The viewer's notice is gone with
+/// the session window, so the host log has to keep the cause (e.g. for a locked, unattended host).
+fn abort_stream(
+    what: &str,
+    err: &dyn std::fmt::Display,
+    ctrl_tx: &mpsc::Sender<ControlMsg>,
+    stop: &AtomicBool,
+    stop_notify: &tokio::sync::Notify,
+) {
+    tracing::error!("{what}: {err:#}");
+    let _ = ctrl_tx.try_send(ControlMsg::Notice(format!("{what}: {err:#}")));
+    stop.store(true, Ordering::Relaxed);
+    stop_notify.notify_waiters();
+}
+
 /// Capture stage (this thread) + encode stage (its own thread), connected by a one-slot queue.
 ///
 /// Capturing/colour-converting frame N+1 overlaps with encoding frame N, so throughput is
@@ -788,9 +803,7 @@ fn run_capture_encode_loop(cl: CaptureLoop) {
         match open_frame_source(frame_source.as_ref(), cur_monitor, agent_mode) {
             Ok(c) => Some(c),
             Err(e) => {
-                let _ = ctrl_tx.try_send(ControlMsg::Notice(format!("抓屏初始化失败: {e:#}")));
-                stop.store(true, Ordering::Relaxed);
-                stop_notify.notify_waiters();
+                abort_stream("抓屏初始化失败", &e, &ctrl_tx, &stop, &stop_notify);
                 return;
             }
         };
@@ -829,9 +842,7 @@ fn run_capture_encode_loop(cl: CaptureLoop) {
         {
             Ok(h) => h,
             Err(e) => {
-                let _ = ctrl_tx.try_send(ControlMsg::Notice(format!("编码线程启动失败: {e}")));
-                stop.store(true, Ordering::Relaxed);
-                stop_notify.notify_waiters();
+                abort_stream("编码线程启动失败", &e, &ctrl_tx, &stop, &stop_notify);
                 return;
             }
         }
@@ -1057,9 +1068,7 @@ fn run_encode_stage(stage: EncodeStage) {
     let mut encoder = match make_encoder(codec, false, cur_w, cur_h, init_fps, cur_bitrate) {
         Ok(enc) => enc,
         Err(e) => {
-            let _ = ctrl_tx.try_send(ControlMsg::Notice(format!("编码器初始化失败: {e:#}")));
-            stop.store(true, Ordering::Relaxed);
-            stop_notify.notify_waiters();
+            abort_stream("编码器初始化失败", &e, &ctrl_tx, &stop, &stop_notify);
             return;
         }
     };
@@ -1178,6 +1187,87 @@ mod tests {
         assert_eq!((out.timestamp_us, out.content_changed), (42, true));
         let same = apply_resolution_cap(raw, (0, 0));
         assert_eq!((same.width, same.height), (2560, 1440));
+    }
+
+    /// Collects everything logged on this thread while `f` runs.
+    fn capture_log(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || w.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, f);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn capture_init_failure_reaches_the_host_log_and_the_viewer() {
+        let (video_tx, _video_rx) = mpsc::channel(1);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let factory: FrameSourceFactory =
+            Arc::new(|_, _| anyhow::bail!("DuplicateOutput1 returned 0x80070005"));
+        let cl = CaptureLoop {
+            codec: VideoCodec::H264,
+            agent_mode: true,
+            params: Arc::new(Mutex::new(StreamParams {
+                target_fps: 60,
+                monitor_index: 0,
+                res_cap: (0, 0),
+            })),
+            stop: Arc::clone(&stop),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            force_keyframe: Arc::new(AtomicBool::new(false)),
+            last_encode_us: Arc::new(AtomicU32::new(0)),
+            video_tx,
+            ctrl_tx,
+            flow: Arc::new(Mutex::new(FlowController::new(4000, Instant::now()))),
+            frame_source: Some(factory),
+        };
+        let log = capture_log(|| run_capture_encode_loop(cl));
+
+        assert!(stop.load(Ordering::Relaxed));
+        match ctrl_rx.try_recv().unwrap() {
+            ControlMsg::Notice(n) => assert!(n.contains("抓屏初始化失败"), "{n}"),
+            other => panic!("unexpected control message: {other:?}"),
+        }
+        assert!(
+            log.contains("ERROR") && log.contains("0x80070005"),
+            "host log misses the capture failure: {log:?}"
+        );
+    }
+
+    #[test]
+    fn aborted_stream_logs_the_full_cause_and_stops_the_session() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(1);
+        let stop = AtomicBool::new(false);
+        let err = anyhow::anyhow!("0xC00D36B4").context("SetOutputType");
+        let log = capture_log(|| {
+            abort_stream(
+                "编码器初始化失败",
+                &err,
+                &ctrl_tx,
+                &stop,
+                &tokio::sync::Notify::new(),
+            )
+        });
+        assert!(stop.load(Ordering::Relaxed));
+        let full = "编码器初始化失败: SetOutputType: 0xC00D36B4";
+        assert!(log.contains("ERROR") && log.contains(full), "{log}");
+        assert!(matches!(ctrl_rx.try_recv(), Ok(ControlMsg::Notice(n)) if n == full));
     }
 
     #[test]

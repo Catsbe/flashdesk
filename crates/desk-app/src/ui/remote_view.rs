@@ -2055,7 +2055,7 @@ fn path_bar_with_shortcuts(
         if popup_open {
             ui.memory_mut(|m| m.close_popup());
         }
-        navigate_to = Some(path_input.clone());
+        navigate_to = Some(crate::transfer::normalize_bare_drive(path_input));
     }
 
     let popup_w = anchor_resp.rect.width().clamp(210.0, 320.0);
@@ -5427,6 +5427,56 @@ mod tests {
                 !ctx.memory(|m| m.is_popup_open(captured_pid.unwrap())),
                 "popup should close after picking an item at {w}x{h}"
             );
+        }
+    }
+
+    /// Types `text` into a path bar, presses Enter and returns where it navigates to.
+    fn submit_path_bar(id_salt: &str, text: &str) -> Option<String> {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut path_input = text.to_string();
+        let mut nav = None;
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // Lay out, focus the text field with Tab, then submit with Enter.
+        for events in [vec![], vec![key(Key::Tab)], vec![], vec![key(Key::Enter)], vec![]] {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 440.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(t) =
+                        path_bar_with_shortcuts(ui, id_salt, &mut path_input, "", &[], false)
+                    {
+                        nav = Some(t);
+                    }
+                });
+            });
+        }
+        nav
+    }
+
+    #[test]
+    fn bare_drive_typed_into_a_path_bar_opens_the_drive_root() {
+        // `C:` without a backslash means "current directory on C:", so files and folders created
+        // under it used to land next to the program instead of in the drive root.
+        for bar in ["local_path_bar", "remote_path_bar"] {
+            for typed in ["C:", " C: ", "C:/", r"C:\"] {
+                let nav = submit_path_bar(bar, typed).expect("Enter must navigate");
+                assert_eq!(nav, r"C:\", "{bar}: typed {typed:?}");
+                assert!(Path::new(&nav).join("新建").is_absolute());
+            }
+            // Everything else is passed through untouched.
+            for typed in ["", r"D:\work", r"\\nas\share", "D:/a/b/"] {
+                assert_eq!(submit_path_bar(bar, typed).as_deref(), Some(typed), "{bar}");
+            }
         }
     }
 

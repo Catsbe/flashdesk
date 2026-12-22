@@ -1,10 +1,11 @@
 use crate::transfer::{
     compute_bytes_sha256, compute_file_sha256, default_receive_dir, list_local_dir,
-    part_and_meta_paths, scan_local_dir_tree, ResumeMeta,
+    part_and_meta_paths, scan_local_dir_tree_limited, ResumeMeta,
 };
 use anyhow::Result;
+use protocol::framing::MAX_FRAME_LEN;
 use protocol::noise::{NoiseStream, NoiseWriter};
-use protocol::transfer::{FileMsg, RemoteTreeFile, FILE_CHUNK_SIZE};
+use protocol::transfer::{FileEntry, FileMsg, RemoteTreeFile, FILE_CHUNK_SIZE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +25,16 @@ struct ActiveUpload {
 pub async fn run_host_file_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: NoiseStream<S>,
 ) -> Result<()> {
-    run_host_file_session_with_legacy_flags(stream, false, false).await
+    run_host_file_session_with_options(stream, false, false, MAX_FRAME_LEN).await
+}
+
+/// Host whose listings must fit into `max_msg_len` instead of the real 16 MiB.
+#[cfg(test)]
+pub async fn run_host_file_session_with_msg_limit<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: NoiseStream<S>,
+    max_msg_len: usize,
+) -> Result<()> {
+    run_host_file_session_with_options(stream, false, false, max_msg_len).await
 }
 
 #[cfg(test)]
@@ -33,13 +43,15 @@ pub async fn run_host_file_session_legacy<S: AsyncRead + AsyncWrite + Unpin + Se
     ignore_create_dir: bool,
     ignore_scan_tree: bool,
 ) -> Result<()> {
-    run_host_file_session_with_legacy_flags(stream, ignore_create_dir, ignore_scan_tree).await
+    run_host_file_session_with_options(stream, ignore_create_dir, ignore_scan_tree, MAX_FRAME_LEN)
+        .await
 }
 
-async fn run_host_file_session_with_legacy_flags<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+async fn run_host_file_session_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: NoiseStream<S>,
     ignore_create_dir: bool,
     ignore_scan_tree: bool,
+    max_msg_len: usize,
 ) -> Result<()> {
     let (mut reader, writer, peer_cert) = stream.into_split();
     tracing::info!("host file channel started for '{}'", peer_cert.device_name);
@@ -59,11 +71,7 @@ async fn run_host_file_session_with_legacy_flags<S: AsyncRead + AsyncWrite + Unp
                 let p_clone = path.clone();
                 let res = tokio::task::spawn_blocking(move || list_local_dir(&p_clone)).await;
                 let resp = match res {
-                    Ok(Ok(entries)) => FileMsg::ListDirResp {
-                        path,
-                        entries,
-                        error: None,
-                    },
+                    Ok(Ok(entries)) => list_dir_resp(path, entries, max_msg_len),
                     Ok(Err(e)) => FileMsg::ListDirResp {
                         path,
                         entries: Vec::new(),
@@ -233,8 +241,9 @@ async fn run_host_file_session_with_legacy_flags<S: AsyncRead + AsyncWrite + Unp
                     continue;
                 }
                 let p_clone = path.clone();
+                let entry_budget = max_msg_len.saturating_sub(TREE_RESP_FIXED_BYTES + path.len());
                 let resp = match tokio::task::spawn_blocking(move || {
-                    scan_local_dir_tree(Path::new(p_clone.trim()))
+                    scan_local_dir_tree_limited(Path::new(p_clone.trim()), entry_budget)
                 })
                 .await
                 {
@@ -282,6 +291,32 @@ async fn run_host_file_session_with_legacy_flags<S: AsyncRead + AsyncWrite + Unp
 
     tracing::info!("host file channel closed for '{}'", peer_cert.device_name);
     Ok(())
+}
+
+/// Upper bound for everything in a `ScanDirTreeResp` except its path, files and empty dirs.
+const TREE_RESP_FIXED_BYTES: usize = 64;
+
+/// A message above the frame limit cannot be sent: the attempt fails and ends the whole file
+/// session. Answer an oversized folder with an error instead, which keeps the tunnel usable.
+fn list_dir_resp(path: String, entries: Vec<FileEntry>, max_msg_len: usize) -> FileMsg {
+    let count = entries.len();
+    let resp = FileMsg::ListDirResp {
+        path,
+        entries,
+        error: None,
+    };
+    if bincode::serialized_size(&resp).is_ok_and(|n| n <= max_msg_len as u64) {
+        return resp;
+    }
+    let FileMsg::ListDirResp { path, .. } = resp else {
+        unreachable!()
+    };
+    tracing::warn!("listing of '{path}' is too large to send ({count} entries)");
+    FileMsg::ListDirResp {
+        path,
+        entries: Vec::new(),
+        error: Some(format!("该目录直接包含 {count} 个条目，数量过多无法列出")),
+    }
 }
 
 async fn send_file_msg<W: AsyncWrite + Unpin>(

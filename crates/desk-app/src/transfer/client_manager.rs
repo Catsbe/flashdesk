@@ -3,7 +3,8 @@ use crate::net::direct::connect_direct_channel;
 use crate::transfer::{
     compute_bytes_sha256, compute_file_sha256, is_windows_drive_root, join_win_path,
     part_and_meta_paths, pick_default_root_dir, scan_local_dir_tree, validate_new_folder_name,
-    ResumeMeta, TransferDirection, TransferRecord, TransferState, MAX_TRANSFER_DIR_DEPTH,
+    ResumeMeta, TransferDirection, TransferRecord, TransferState, DIR_TREE_TOO_LARGE,
+    MAX_TRANSFER_DIR_DEPTH,
 };
 use anyhow::{Context, Result};
 use protocol::auth::{DeviceBundle, RelayNodeConfig};
@@ -1894,6 +1895,8 @@ enum ScanFastOutcome {
         files: Vec<RemoteFileItem>,
         total_bytes: u64,
     },
+    /// The tree does not fit into one message; the tunnel stays clean.
+    TooLarge,
     TimedOut,
     Cancelled,
 }
@@ -1919,6 +1922,9 @@ async fn scan_remote_tree_fast<W: AsyncWrite + Unpin>(
             ..
         }) => {
             if let Some(err) = error {
+                if err == DIR_TREE_TOO_LARGE {
+                    return Ok(ScanFastOutcome::TooLarge);
+                }
                 anyhow::bail!("{err}");
             }
             let mut dirs_to_create = Vec::new();
@@ -2298,6 +2304,10 @@ where
                 files_to_download = files;
                 total_bytes = total;
             }
+            ScanFastOutcome::TooLarge => {
+                *peer_supports_tree_scan = Some(true);
+                need_bfs = true;
+            }
             ScanFastOutcome::TimedOut => {
                 *peer_supports_tree_scan = Some(false);
                 // Destroy the tainted tunnel before opening a clean tunnel for BFS fallback.
@@ -2423,6 +2433,7 @@ pub async fn run_download_dir_over_stream<W: AsyncWrite + Unpin>(
             .await?;
             Ok(rec)
         }
+        ScanFastOutcome::TooLarge => anyhow::bail!(DIR_TREE_TOO_LARGE),
         ScanFastOutcome::TimedOut => {
             anyhow::bail!("远程目录扫描超时（请通过可重连通道回退兼容模式）")
         }

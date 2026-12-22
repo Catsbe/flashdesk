@@ -115,6 +115,11 @@ pub struct LocalDirTree {
 
 pub const MAX_TRANSFER_DIR_DEPTH: usize = 64;
 
+/// Error text of a tree listing that does not fit into one message. The viewer compares against
+/// it and falls back to listing folder by folder; a viewer without that fallback shows it as is.
+pub const DIR_TREE_TOO_LARGE: &str =
+    "文件夹内条目过多，无法一次列出；请升级主控端，或分成几个子文件夹下载";
+
 pub fn is_windows_drive_root(path: &str) -> bool {
     let t = path.trim();
     let bytes = t.as_bytes();
@@ -125,13 +130,21 @@ pub fn is_windows_drive_root(path: &str) -> bool {
             && (bytes[2] == b'\\' || bytes[2] == b'/'))
 }
 
+/// Turns a bare drive into its root: `C:` alone is drive-*relative* on Windows, i.e. it means the
+/// process' current directory on `C:`. Every other path is returned unchanged.
+pub fn normalize_bare_drive(path: &str) -> String {
+    match path.trim().chars().next() {
+        Some(drive) if is_windows_drive_root(path) => format!("{drive}:\\"),
+        _ => path.to_string(),
+    }
+}
+
 pub fn join_win_path(base: &str, rel: &str) -> Result<String> {
     let base_trimmed = base.trim();
     anyhow::ensure!(!base_trimmed.is_empty(), "目标基路径不能为空");
     let mut base_norm = base_trimmed.replace('/', "\\");
     if is_windows_drive_root(&base_norm) {
-        let drive = base_norm.chars().next().unwrap();
-        base_norm = format!("{drive}:\\");
+        base_norm = normalize_bare_drive(&base_norm);
     } else {
         while base_norm.ends_with('\\') {
             base_norm.pop();
@@ -197,10 +210,19 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 }
 
 pub fn scan_local_dir_tree(root: &Path) -> Result<LocalDirTree> {
-    with_user_impersonation_if_needed(root, || scan_local_dir_tree_inner(root))
+    scan_local_dir_tree_limited(root, usize::MAX)
 }
 
-fn scan_local_dir_tree_inner(root: &Path) -> Result<LocalDirTree> {
+/// Like [`scan_local_dir_tree`], but gives up with [`DIR_TREE_TOO_LARGE`] as soon as the entries
+/// would take more than `max_wire_bytes` inside a `ScanDirTreeResp`.
+pub fn scan_local_dir_tree_limited(root: &Path, max_wire_bytes: usize) -> Result<LocalDirTree> {
+    with_user_impersonation_if_needed(root, || scan_local_dir_tree_inner(root, max_wire_bytes))
+}
+
+fn scan_local_dir_tree_inner(root: &Path, max_wire_bytes: usize) -> Result<LocalDirTree> {
+    // bincode: 8-byte length prefix per string, 8 bytes for the size.
+    const FILE_FIXED_BYTES: usize = 4 * 8;
+    const DIR_FIXED_BYTES: usize = 8;
     let root_str = root.to_string_lossy();
     anyhow::ensure!(
         !is_windows_drive_root(&root_str),
@@ -229,6 +251,7 @@ fn scan_local_dir_tree_inner(root: &Path) -> Result<LocalDirTree> {
     let mut empty_dirs = Vec::new();
     let mut total_bytes = 0u64;
     let mut skipped_symlinks = 0usize;
+    let mut wire_bytes = 0usize;
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
 
     while let Some((dir_abs, rel_dir, depth)) = stack.pop() {
@@ -265,6 +288,11 @@ fn scan_local_dir_tree_inner(root: &Path) -> Result<LocalDirTree> {
                 has_any_file = true;
                 let size = meta.len();
                 total_bytes = total_bytes.saturating_add(size);
+                wire_bytes += FILE_FIXED_BYTES
+                    + path.to_string_lossy().len()
+                    + rel_dir.len()
+                    + name.len();
+                anyhow::ensure!(wire_bytes <= max_wire_bytes, DIR_TREE_TOO_LARGE);
                 files.push(LocalTreeFile {
                     abs_path: path,
                     rel_dir: rel_dir.clone(),
@@ -275,6 +303,8 @@ fn scan_local_dir_tree_inner(root: &Path) -> Result<LocalDirTree> {
         }
 
         if !has_any_file && child_dirs.is_empty() {
+            wire_bytes += DIR_FIXED_BYTES + rel_dir.len();
+            anyhow::ensure!(wire_bytes <= max_wire_bytes, DIR_TREE_TOO_LARGE);
             empty_dirs.push(rel_dir);
         } else {
             for child in child_dirs {
@@ -936,7 +966,7 @@ mod tests {
         send_create_remote_dir, SafeFileReader,
     };
     use crate::transfer::host_handler::{
-        run_host_file_session, run_host_file_session_legacy,
+        run_host_file_session, run_host_file_session_legacy, run_host_file_session_with_msg_limit,
         stream_download_after_meta_with_reader_for_test,
     };
     use protocol::auth::RootKeypair;
@@ -1574,6 +1604,184 @@ mod tests {
             t.abort();
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn tree_resp_size(path: &str, tree: LocalDirTree) -> usize {
+        let files = tree.files.into_iter().map(|f| protocol::transfer::RemoteTreeFile {
+            path: f.abs_path.to_string_lossy().into_owned(),
+            rel_dir: f.rel_dir,
+            file_name: f.file_name,
+            size: f.size,
+        });
+        let resp = protocol::transfer::FileMsg::ScanDirTreeResp {
+            path: path.to_string(),
+            files: files.collect(),
+            empty_dirs: tree.empty_dirs,
+            total_bytes: tree.total_bytes,
+            skipped_symlinks: tree.skipped_symlinks,
+            error: None,
+        };
+        bincode::serialized_size(&resp).unwrap() as usize
+    }
+
+    /// `dirs` folders with `per_dir` small files each, plus one empty folder.
+    fn make_bundle(root: &Path, dirs: usize, per_dir: usize) {
+        for d in 0..dirs {
+            let sub = root.join(format!("目录{d}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..per_dir {
+                std::fs::write(sub.join(format!("报表{f}.txt")), format!("{d}-{f}")).unwrap();
+            }
+        }
+        std::fs::create_dir_all(root.join("空目录")).unwrap();
+    }
+
+    #[test]
+    fn tree_scan_budget_matches_the_real_message_size() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_budget_{}", Uuid::new_v4()));
+        let bundle = tmp.join("bundle");
+        make_bundle(&bundle, 3, 5);
+        let path = bundle.to_string_lossy().into_owned();
+        let size = tree_resp_size(&path, scan_local_dir_tree(&bundle).unwrap());
+
+        // The smallest budget that still accepts the tree is exactly its share of the message.
+        let smallest = (0..=size)
+            .find(|b| scan_local_dir_tree_limited(&bundle, *b).is_ok())
+            .unwrap();
+        let overhead = size - smallest - path.len();
+        assert!(overhead <= 64, "fixed part of the message is {overhead} bytes");
+        let err = scan_local_dir_tree_limited(&bundle, smallest - 1).unwrap_err();
+        assert_eq!(err.to_string(), DIR_TREE_TOO_LARGE);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tree_above_message_limit_is_downloaded_folder_by_folder() {
+        let tmp = std::env::temp_dir().join(format!("fdesk_limit_{}", Uuid::new_v4()));
+        let bundle = tmp.join("remote").join("bundle");
+        let local_dst = tmp.join("local");
+        std::fs::create_dir_all(&local_dst).unwrap();
+        make_bundle(&bundle, 6, 10);
+        let path = bundle.to_string_lossy().into_owned();
+        // Half the tree fits into a message: every single folder does, the whole tree does not.
+        let limit = tree_resp_size(&path, scan_local_dir_tree(&bundle).unwrap()) / 2;
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session_with_msg_limit(host_ns, limit));
+        let (r, w, _) = viewer_ns.into_split();
+        let mut conn = Some((SafeFileReader::spawn(r), w));
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut scan_cap = None;
+        let (rec, tainted) = run_download_dir_with_reconnect(
+            &mut conn,
+            || async { anyhow::bail!("the tunnel must stay usable") },
+            &mut scan_cap,
+            Uuid::new_v4(),
+            &path,
+            &local_dst,
+            "limit",
+            &records,
+            &cancel,
+            &|| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rec.state, TransferState::Done);
+        assert_eq!((rec.total_files, rec.completed_files), (60, 60));
+        assert!(!tainted);
+        assert_eq!(scan_cap, Some(true), "the peer does support tree scans");
+        let out = local_dst.join("bundle");
+        assert!(out.join("空目录").is_dir());
+        assert_eq!(std::fs::read(out.join("目录5").join("报表9.txt")).unwrap(), b"5-9");
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_above_message_limit_is_reported_without_losing_the_tunnel() {
+        use protocol::transfer::FileMsg;
+        let tmp = std::env::temp_dir().join(format!("fdesk_flat_{}", Uuid::new_v4()));
+        make_bundle(&tmp, 1, 40);
+
+        let (mut viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session_with_msg_limit(host_ns, 2048));
+        for (dir, expected) in [("目录0", None), ("空目录", Some(0))] {
+            let path = tmp.join(dir).to_string_lossy().into_owned();
+            let req = bincode::serialize(&FileMsg::ListDirReq { path: path.clone() }).unwrap();
+            viewer_ns.send_msg(&req).await.unwrap();
+            let raw = viewer_ns.recv_msg().await.expect("tunnel must survive");
+            let FileMsg::ListDirResp { path: p, entries, error } =
+                bincode::deserialize(&raw).unwrap()
+            else {
+                panic!("unexpected reply")
+            };
+            assert_eq!(p, path);
+            assert!(entries.is_empty());
+            match expected {
+                None => assert!(error.unwrap().contains("40 个条目")),
+                Some(_) => assert_eq!(error, None),
+            }
+        }
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Real 16 MiB+ tree listing over a real tunnel (creates ~16k empty files, takes a while):
+    /// `cargo test -p desk-app oversized_real_tree -- --ignored --test-threads=1`
+    #[tokio::test]
+    #[ignore = "creates ~16k files on disk"]
+    async fn oversized_real_tree_download_still_lists_every_file() {
+        let id = Uuid::new_v4().simple().to_string();
+        let tmp = std::env::temp_dir().join(format!("fdbig_{}", &id[..8]));
+        let remote_bundle = tmp.join("remote").join("big_tree");
+        let local_dst = tmp.join("local");
+        std::fs::create_dir_all(&local_dst).unwrap();
+        // CJK names cost 3 bytes per character on the wire but one path unit on disk.
+        let (dirs, per_dir) = (20usize, 850usize);
+        for d in 0..dirs {
+            let sub = remote_bundle.join(format!("{}{d:02}", "归档".repeat(34)));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..per_dir {
+                std::fs::write(sub.join(format!("{}{f:04}.txt", "报表".repeat(45))), b"").unwrap();
+            }
+        }
+
+        let (viewer_ns, host_ns) = make_paired_noise_streams().await;
+        let host_task = tokio::spawn(run_host_file_session(host_ns));
+        let (r, w, _) = viewer_ns.into_split();
+        let mut conn = Some((SafeFileReader::spawn(r), w));
+        let records = Arc::new(Mutex::new(Vec::<TransferRecord>::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut scan_cap = None;
+        // Listing is what is under test: stop once the first few files have arrived.
+        let (rec_c, cancel_c) = (Arc::clone(&records), Arc::clone(&cancel));
+        let started = std::time::Instant::now();
+        let res = run_download_dir_with_reconnect(
+            &mut conn,
+            || async { anyhow::bail!("file tunnel broke and had to be reopened") },
+            &mut scan_cap,
+            Uuid::new_v4(),
+            &remote_bundle.to_string_lossy(),
+            &local_dst,
+            "big-tree",
+            &records,
+            &cancel,
+            &move || {
+                if rec_c.lock().unwrap().iter().any(|r| r.completed_files >= 5) {
+                    cancel_c.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+        )
+        .await;
+        println!("oversized tree finished after {:?}", started.elapsed());
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let (rec, _) = res.expect("an oversized tree must not break the file tunnel");
+        assert_eq!(rec.total_files, dirs * per_dir);
+        assert!(rec.completed_files >= 5);
     }
 
     #[tokio::test]
