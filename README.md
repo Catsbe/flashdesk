@@ -34,7 +34,7 @@ crates/desk-app                      Windows 桌面端 + 被控核心（flashdes
 crates/installer                     纯 Rust 图形化自解压安装程序（flashdesk-setup-stub.exe → FlashDesk-Setup.exe）
 crates/release-tool                  发版工具 CLI（flashdesk-release.exe：pack / publish / build-setup，支持自动拉线上基线）
 deploy/                              Ubuntu 一键部署脚本（含 ufw + nftables/firewalld 拦截检测）与运维指南
-docs/                                架构、自动更新与安装器、测试指南、踩坑排错库与待办清单
+docs/                                架构、自动更新与安装器、测试指南、日志与日常维护、踩坑排错库与待办清单
 ```
 
 ## 快速开始
@@ -77,6 +77,7 @@ cargo build --release -p relay-server --target x86_64-unknown-linux-musl
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 系统架构、工作区模块分工、网络拓扑与无 `D:` 盘工具链配置
 - [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) — 安装包、轻量稳定基座、二进制差量自动更新与跨机发版 CLI
 - [docs/TESTING.md](docs/TESTING.md) — 自动化测试、编译与打包审计、`--self-test`、`--link-bench` 基准解读与真机联调清单
-- [docs/PITFALLS.md](docs/PITFALLS.md) — 按领域/症状索引的历史踩坑与排错库（`#1–#28` + `#S1–#S11`）
+- [docs/OPERATIONS.md](docs/OPERATIONS.md) — 日志设计、定期检查与备份
+- [docs/PITFALLS.md](docs/PITFALLS.md) — 按领域/症状索引的历史踩坑与排错库（`#1–#29` + `#S1–#S11`）
 - [docs/backlog.md](docs/backlog.md) — 已知遗留、可扩展方向与待拍板项
 - [deploy/README.md](deploy/README.md) — Ubuntu 中转部署与运维

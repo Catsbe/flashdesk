@@ -42,7 +42,8 @@ flashdesk/
 │   ├── ARCHITECTURE.md                 # 本文档（当前架构与工具链）
 │   ├── AUTO_UPDATE_AND_INSTALLER.md    # 安装包、轻量基座、OTA 差量更新与跨机发版 CLI
 │   ├── TESTING.md                      # 自动化测试、编译审计、--self-test、--link-bench 与真机联调
-│   ├── PITFALLS.md                     # 按领域索引的历史踩坑与排错库（#1–#28 + #S1–#S11）
+│   ├── OPERATIONS.md                   # 日志设计、定期检查与备份
+│   ├── PITFALLS.md                     # 按领域索引的历史踩坑与排错库（#1–#29 + #S1–#S11）
 │   ├── backlog.md                      # 未实现扩展方向与待拍板项
 │   └── archive/                        # 冷归档历史快照（不常驻、不维护）
 └── crates/
@@ -92,7 +93,7 @@ flashdesk/
             ├── input/win_input.rs      # 虚拟桌面归一化坐标、SendInput、切桌面锁键重同步与防粘键
             ├── clipboard/mod.rs        # 防回环双向剪贴板（文字/图 ≤ 8 MiB）、单常驻重试 worker（60s UAC 窗口，防并发覆盖）
             ├── transfer/
-            │   ├── mod.rs              # 256 KiB 分块断点续传、SHA-256、递归目录树扫描（深 ≤ 64、跳 Junction）、SYSTEM 用户目录模拟
+            │   ├── mod.rs              # 256 KiB 分块断点续传、SHA-256、递归目录树扫描（深 ≤ 64、跳 Junction、单条响应 ≤ 16 MiB，超限改为逐个目录列出）、SYSTEM 用户目录模拟
             │   ├── host_handler.rs     # 被控端文件/目录扫描/建目录请求处理（读失败即时回错不静默挂起）
             │   └── client_manager.rs   # 主控端队列、SafeFileReader 隔离取消/超时、海外节点 PairTunnel 分流与兼容降级
             ├── service/

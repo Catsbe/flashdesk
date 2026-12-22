@@ -55,7 +55,7 @@ cargo test --workspace -- --test-threads=1
 cargo test -p desk-app --release -- --test-threads=1
 ```
 
-各 crate 测试覆盖重点（随迭代增长，不写死固定总数，预期全部 `ok`，另有 2 项硬件/桌面切换测试默认 `ignored`）：
+各 crate 测试覆盖重点（随迭代增长，不写死固定总数，预期全部 `ok`，硬件、桌面切换和超大目录测试默认 `ignored`）：
 
 | 测试集 | 覆盖内容 |
 |---|---|
@@ -65,6 +65,14 @@ cargo test -p desk-app --release -- --test-threads=1
 | `base-runtime` | 卸载辅助逻辑（跨用户 UAC 清理配置路径校验） |
 | `relay-server` (`relay_e2e`) | 中转端端到端（含多轮断线重连并发、最新连接优先路由、`UpdateChannel` 根签发布/分块下载与 `CheckUpdateNow` 远程触发） |
 | `release-tool` | `pack` 差量生成/清单签名、`build-setup` 载荷提取校验、独立本地配置与跨节点自动拉取线上基线算增量 |
+
+### 超大目录下载（改动目录扫描或文件通道后必跑，坑 #29）
+
+在临时目录建约 1.7 万个空文件，走真实文件通道下载，确认清单完整且通道不断；结束后自动清理，约 15 秒：
+
+```powershell
+cargo test -p desk-app oversized_real_tree -- --ignored --nocapture --test-threads=1
+```
 
 ### 锁屏 / 解锁端到端（改动抓屏或桌面切换后必跑，坑 #22）
 
@@ -310,13 +318,13 @@ Start-Process -FilePath "$tmpInst\bin\flashdesk-uninstall.exe" -ArgumentList "--
 
 ## 6. 出问题时请收集
 
+> 各日志文件的完整路径见 [OPERATIONS.md](OPERATIONS.md) §一。
+
 1. **HUD 截图**：点击工具栏「详情」展开的全部统计行。
-2. **主控端日志**：`%USERPROFILE%\.flashdesk\flashdesk.log`（仅显式传 `--config <路径>` 时写在该配置文件同级）。
-3. **被控端日志**：
-   - 服务模式：`C:\ProgramData\FlashDesk\flashdesk-agent.log` 及 `<InstallDir>\logs\base-service.log`（提权操作报错另见 `C:\ProgramData\FlashDesk\flashdesk-elevated.log`，目录不可写时回退至 `%TEMP%\flashdesk-elevated.log`）。
-   - GUI 被控：`%USERPROFILE%\.flashdesk\flashdesk.log`。
+2. **主控端日志**：`flashdesk.log`；主界面打不开时另附 `flashdesk-error.log`。
+3. **被控端日志**：装了服务的取 `flashdesk-agent.log` 和 `base-service.log`，提权操作报错另取 `flashdesk-elevated.log`；没装服务的取 `flashdesk.log`。
 4. **基准输出**：被控端机器第 4 步 `--link-bench` 完整输出。
-5. **锁屏连不上**：记录连接时间、锁屏时长与显示器是否熄灭，在 `flashdesk-agent.log` 按时间定位是否出现 `host session started`、`capture worker started on desktop 'Winlogon'`、`no DXGI frame … after 500ms`、`capture worker cannot attach to the input desktop` 或 `capture re-open failed`（注：`抓屏初始化失败` 显示在主控端提示条，不会写入 `flashdesk-agent.log`）。
+5. **锁屏连不上**：记录连接时间、锁屏时长与显示器是否熄灭，在 `flashdesk-agent.log` 按时间定位是否出现 `host session started`、`capture worker started on desktop 'Winlogon'`、`no DXGI frame … after 500ms`、`capture worker cannot attach to the input desktop` 或 `capture re-open failed`或 `抓屏初始化失败`。
 
 ---
 

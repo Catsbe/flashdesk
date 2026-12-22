@@ -1,6 +1,6 @@
 # FlashDesk 工程踩坑与排错库
 
-> 本文档是按需检索的排错参考库（当前版本见 [Cargo.toml](../Cargo.toml)，整合原 Pitfalls `#1–#24`、跨会话工程补坑 `#S1–#S11` 及后续新增踩坑 `#25–#28`）。
+> 本文档是按需检索的排错参考库（当前版本见 [Cargo.toml](../Cargo.toml)，整合原 Pitfalls `#1–#24`、跨会话工程补坑 `#S1–#S11` 及后续新增踩坑 `#25–#29`）。
 > **请先通过下方索引表定位对应编号，无需通读全文。** 2026-12-01 的早期阶段全景快照已冷归档于 [archive/PITFALLS_SUMMARY_2026-12-01.md](archive/PITFALLS_SUMMARY_2026-12-01.md)。
 
 ---
@@ -16,7 +16,7 @@
 | **输入/剪贴板/内存/窗** | `#21` `#S4` `#24` `#25` | `egui-winit` 吞 `Ctrl+C/V/X` 按下；锁键/7 个 Shift 符号/系统键缺失；每帧 `thread::scope` 致 NVIDIA GUI 进程 70KB/线程 OOM 闪退；工具栏拖动泄漏点击 & 子窗标题勿含 `"FlashDesk"` |
 | **抓屏与编解码** | `#8` `#9` `#10` `#22` `#S5` | 双显卡/HDR DXGI 报错三层降级；沙箱隔离桌面 `0x80070005/6` 边界；静止黑屏/坏 MFT/异步死等；同线程碰 D3D 后 `SetThreadDesktop` 永久 `ACCESS_LOST`；测试虚拟屏误伤同机向日葵 |
 | **服务与 UAC** | `#15` `#20` `#27` `#S6–#S9` | `SeTcbPrivilege`/`winlogon` 回退与 ToolHelp 判活；快速启动注销抢拉 `--agent` 拖慢关机；UAC 全链路切换防黑屏/粘键/`HDESK` 泄漏/假 UIPI 横幅；配置同步/固定目录/托盘免 UAC 停服/SYSTEM 用户目录 |
-| **网络/流控/运维** | `#11` `#12` `#14` `#16` `#19` `#26` `#28` `#S10` `#S11` | 半开死连接路由；`tokio::select!` 取消安全破坏 Noise 流；5M 小水管关键帧风暴与 2s 排队；宿主机 `nftables`/`firewalld` 拦截；下载失败宿主静默丢错卡死 `DownloadMeta`；OTA 切槽致 Windows 防火墙拦截 19444；时钟超前/debug 日志/IPv6；公开库敏感信息脱敏 |
+| **网络/流控/运维** | `#11` `#12` `#14` `#16` `#19` `#26` `#28` `#29` `#S10` `#S11` | 半开死连接路由；`tokio::select!` 取消安全破坏 Noise 流；5M 小水管关键帧风暴与 2s 排队；宿主机 `nftables`/`firewalld` 拦截；下载失败宿主静默丢错卡死 `DownloadMeta`；超大文件夹报 `early eof` 断开文件通道；OTA 切槽致 Windows 防火墙拦截 19444；时钟超前/debug 日志/IPv6；公开库敏感信息脱敏 |
 
 ---
 
@@ -163,6 +163,11 @@
 ### 坑 #28（v0.1.11–v0.1.12，`1e5e580`/`652cca1`）：OTA 切槽换路径后 Windows 防火墙拦截 TCP 19444 直连 & 多工作区 `CARGO_TARGET_DIR` mtime 假缓存
 - **Windows 防火墙**：旧规则绑死具体 `versions\<old>\flashdesk-core.exe` 路径，OTA 升版换槽后局域网直连失效。现已通过 [base-common](../crates/base-common/src/lib.rs) 统一维护按端口放行的入站规则 `FlashDesk Direct TCP`，安装器、服务、切槽更新以及 GUI 开启直连/改端口时自动幂等重写规则（详见 [AUTO_UPDATE_AND_INSTALLER.md](AUTO_UPDATE_AND_INSTALLER.md)）。
 - **共享 `CARGO_TARGET_DIR` 假缓存**：同机多个 checkout 共用 `target-flashdesk` 时，Cargo 可能因另一目录编译时间戳更新而跳过重编导致测试跑出旧二进制。切换工作区发现异样时先 `cargo clean -p <workspace crates>`。
+
+### 坑 #29：下载几万个文件的文件夹，文件通道直接断开（`early eof`）
+- **根因**：目录清单作为一条消息发送，超过 `MAX_FRAME_LEN`（16 MiB）时 `send_msg` 报错，被控端随即结束整个文件会话。中文名每字占 3 字节，路径又重复三次，实测 1.7 万个长中文名文件就会触发。
+- **方案**：[transfer/mod.rs](../crates/desk-app/src/transfer/mod.rs) 扫描时累计消息体积，超限立即返回 `DIR_TREE_TOO_LARGE`；主控端收到后在同一条通道上改为逐个目录列出。单个目录自身超限则只报错，不断通道。
+- **注意**：主控端按这段文字识别超限，两端必须共用 `DIR_TREE_TOO_LARGE` 常量，改了文字，新旧版本之间就不会自动改用逐个目录列出。
 
 ### 坑 #S10 & #S11：公网运维 3 暗坑 & 公开库防泄露红线
 - **#S10（运维排查）**：① `DeviceCert::verify` 校验 `issued_at <= now + 300`，云服时钟慢会拒新签证书（先查 NTP）；② 中转服握手超时/接单超时打在 `debug!` 级别，排障需临时给 systemd 设 `RUST_LOG=debug`；③ 中转走纯 TCP 不读系统 HTTP/SOCKS 代理，配域名勿加 `AAAA`（IPv6）且 Cloudflare 必开灰云（仅 DNS）。

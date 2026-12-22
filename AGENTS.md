@@ -1,6 +1,6 @@
 # AGENTS.md — FlashDesk 开发接手薄入口
 
-> **上次文档体检**：2026-12-21（基线 `c131fea`）
+> **上次文档体检**：2026-12-22（基线 `89f0205`）
 
 自建不限速 60fps Windows 远程桌面（Rust workspace：`protocol` + `relay-server` + `base-common` + `base-runtime` + `desk-app` + `release-tool` + `installer`，当前版本号见 [Cargo.toml](Cargo.toml)）。
 
@@ -13,6 +13,7 @@
 | 了解模块分工、网络拓扑、无 `D:` 盘工具链覆盖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | 改动安装包、轻量基座、OTA 差量更新、跨机发版 CLI | [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) |
 | 运行测试、编译打包、PE 审计、`--self-test`、`--link-bench`、真机联调 | [docs/TESTING.md](docs/TESTING.md) |
+| 查日志在哪、该看哪份、哪些内容不能记；定期检查与备份 | [docs/OPERATIONS.md](docs/OPERATIONS.md) |
 | 排查具体故障、核查历史踩坑根因（先看顶部索引表） | [docs/PITFALLS.md](docs/PITFALLS.md) |
 | 部署或升级 Linux 中转服、`nftables` / `firewalld` 防火墙 | [deploy/README.md](deploy/README.md) |
 | 查看未做扩展方向与待拍板项 | [docs/backlog.md](docs/backlog.md) |
@@ -67,3 +68,20 @@ cargo test -p desk-app --release -- --test-threads=1
 cargo build --release --workspace
 cargo build --release -p relay-server --target x86_64-unknown-linux-musl
 ```
+
+---
+
+## 5. 改了什么，同步哪篇
+
+> 纯内部调整、用法和规则都没变的，不必改文档。
+
+| 改动 | 同步 |
+| :--- | :--- |
+| 模块分工、协议、连接方式、工具链 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| 安装目录、更新流程、发版命令 | [docs/AUTO_UPDATE_AND_INSTALLER.md](docs/AUTO_UPDATE_AND_INSTALLER.md) |
+| 测试命令、自检与基准开关、真机场景 | [docs/TESTING.md](docs/TESTING.md) |
+| 日志的位置、轮转、关键字，维护与备份步骤 | [docs/OPERATIONS.md](docs/OPERATIONS.md) |
+| 中转部署参数、服务器路径、防火墙处理 | [deploy/README.md](deploy/README.md) |
+| 新踩的坑 | [docs/PITFALLS.md](docs/PITFALLS.md)（顶部索引表也加编号） |
+| 做完或新发现的待办 | [docs/backlog.md](docs/backlog.md) |
+| 新增、移动、归档 `docs/` 文档 | 本文 §1、[README.md](README.md)「文档」、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §二目录树 |
